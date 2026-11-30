@@ -1,4 +1,8 @@
-//! Application-owned bearer authentication for the configured Platform API endpoint.
+//! Application-owned bearer authentication.
+//!
+//! [`ExternalAuthLayer`] authorizes every request that passes through it. Scope it by
+//! composition: add it only to a service whose requests all go to the intended API, such as
+//! one that fixes the request URI above it.
 //!
 //! Place [`ExternalAuthOperationLayer`] outside retry middleware and [`ExternalAuthLayer`]
 //! inside it, before the per-attempt timeout and trace layers. Keep the timeout inside
@@ -19,7 +23,7 @@ use std::{
     task::{Context, Poll},
 };
 
-use http::{HeaderValue, StatusCode, Uri, header::AUTHORIZATION};
+use http::{HeaderValue, StatusCode, header::AUTHORIZATION};
 use rover_http::{HttpRequest, HttpResponse, HttpServiceError, retry::RetryCount};
 use rover_tower::{ResponseFuture, service::replace_ready_service};
 use tower::{
@@ -245,20 +249,19 @@ impl<S: Service<HttpRequest>> Service<HttpRequest> for ExternalAuthOperation<S> 
     }
 }
 
-/// Reads the token immediately before each attempt to the exact configured endpoint.
+/// Reads the token immediately before each attempt and authorizes it with that token.
 ///
 /// The token source is a service so tests and other callers need not use a filesystem.
 /// Pair this with [`ExternalAuthOperationLayer`] outside any transient retry middleware.
 #[derive(Clone, Debug)]
 pub struct ExternalAuthLayer<T> {
     source: T,
-    endpoint: Uri,
 }
 
 impl<T> ExternalAuthLayer<T> {
     /// Constructs an inert layer. Neither construction nor readiness reads the source.
-    pub const fn new(source: T, endpoint: Uri) -> Self {
-        Self { source, endpoint }
+    pub const fn new(source: T) -> Self {
+        Self { source }
     }
 }
 
@@ -269,7 +272,6 @@ impl<S, T: Clone> Layer<S> for ExternalAuthLayer<T> {
         ExternalAuth {
             inner,
             source: self.source.clone(),
-            endpoint: self.endpoint.clone(),
         }
     }
 }
@@ -282,7 +284,6 @@ impl<S, T: Clone> Layer<S> for ExternalAuthLayer<T> {
 pub struct ExternalAuth<S, T> {
     inner: S,
     source: T,
-    endpoint: Uri,
 }
 
 impl<S, T> Service<HttpRequest> for ExternalAuth<S, T>
@@ -307,10 +308,6 @@ where
     }
 
     fn call(&mut self, request: HttpRequest) -> Self::Future {
-        if request.uri() != &self.endpoint {
-            return Box::pin(self.inner.call(request));
-        }
-
         let policy = request
             .extensions()
             .get::<AuthenticationRetryPolicy>()
@@ -357,7 +354,7 @@ mod tests {
 
     use bytes::Bytes;
     use futures::{FutureExt, StreamExt, future::ready, stream};
-    use http::{HeaderMap, HeaderName, Method, Request, Response};
+    use http::{HeaderMap, HeaderName, Method, Request, Response, Uri};
     use rover_http::{
         BodyExt, Full,
         retry::RetryPolicy,
@@ -520,7 +517,7 @@ mod tests {
                 .body(Full::default())
                 .unwrap()))
         });
-        let service = ExternalAuthLayer::new(MockCloneService::new(source), endpoint.clone())
+        let service = ExternalAuthLayer::new(MockCloneService::new(source))
             .layer(MockCloneService::new(http));
 
         let result = service
@@ -708,7 +705,7 @@ mod tests {
             }
         }
 
-        async fn run(self, endpoint: Uri, request_uri: Uri) -> Outcome {
+        async fn run(self, request_uri: Uri) -> Outcome {
             let mut tokens = VecDeque::from(self.source);
             let mut source = MockTokenService::new();
             source
@@ -745,10 +742,7 @@ mod tests {
                 // Authentication must sit between retry and timeout: a source read is
                 // not a network attempt, and each of the two possible sends is bounded.
                 .layer(RetryLayer::new(RetryPolicy::new(Duration::from_secs(5))))
-                .layer(ExternalAuthLayer::new(
-                    MockCloneService::new(source),
-                    endpoint,
-                ))
+                .layer(ExternalAuthLayer::new(MockCloneService::new(source)))
                 .layer(TimeoutLayer::new(Duration::from_secs(1)))
                 .layer(TraceparentLayer::new(new_trace_id()))
                 .service(MockCloneService::new(http));
@@ -796,9 +790,7 @@ mod tests {
         #[case] expected: Result<StatusCode, ExternalAuthError>,
         #[case] sent_tokens: &[&str],
     ) {
-        let outcome = Plan::new(tokens, statuses)
-            .run(endpoint.clone(), endpoint.clone())
-            .await;
+        let outcome = Plan::new(tokens, statuses).run(endpoint.clone()).await;
         let expected_attempts = sent_tokens
             .iter()
             .enumerate()
@@ -851,7 +843,7 @@ mod tests {
             None => Plan::new(&[], &[]),
         };
         plan.source.push(Err(source_failure.clone()));
-        let outcome = plan.run(endpoint.clone(), endpoint).await;
+        let outcome = plan.run(endpoint).await;
 
         assert_that!(outcome.result)
             .is_err()
@@ -860,38 +852,12 @@ mod tests {
     }
 
     #[rstest]
-    #[case::other_origin("https://download.example/api/graphql")]
-    #[case::other_path("https://platform.example/oauth/token")]
     #[tokio::test]
-    async fn unrelated_destinations_do_not_read_or_receive_the_external_token(
-        endpoint: Uri,
-        #[case] destination: Uri,
-    ) {
-        let outcome = Plan::new(&[], &[200])
-            .run(endpoint, destination.clone())
-            .await;
-
-        assert_that!(outcome.result)
-            .is_ok()
-            .is_equal_to(StatusCode::OK);
-        assert_that!(outcome.attempts).is_equal_to(vec![Attempt {
-            method: Method::POST,
-            uri: destination,
-            authorization: Some("must-be-replaced".to_owned()),
-            sensitive: false,
-            api_key: Some("must-be-removed".to_owned()),
-            body: Bytes::from_static(b"original request body"),
-            retries: "rover=retries:0".to_owned(),
-        }]);
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn readiness_does_not_read_the_source(endpoint: Uri) {
+    async fn readiness_does_not_read_the_source() {
         let source = MockTokenService::new();
         let mut http = MockHttpService::new();
         expect_poll_ready!(http);
-        let mut service = ExternalAuthLayer::new(MockCloneService::new(source), endpoint)
+        let mut service = ExternalAuthLayer::new(MockCloneService::new(source))
             .layer(MockCloneService::new(http));
 
         let ready = service.ready().await.map(|_| ());
@@ -943,10 +909,7 @@ mod tests {
         });
         let service = ServiceBuilder::new()
             .layer(ExternalAuthOperationLayer)
-            .layer(ExternalAuthLayer::new(
-                MockCloneService::new(source),
-                endpoint.clone(),
-            ))
+            .layer(ExternalAuthLayer::new(MockCloneService::new(source)))
             .service(http);
         let mut results = stream::iter(0..4)
             .map(|operation| {
@@ -1035,7 +998,7 @@ mod tests {
         });
         let service = ServiceBuilder::new()
             .layer(ExternalAuthOperationLayer)
-            .layer(ExternalAuthLayer::new(source, endpoint.clone()))
+            .layer(ExternalAuthLayer::new(source))
             .layer(TimeoutLayer::new(Duration::from_secs(1)))
             .service(http);
 
