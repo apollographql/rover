@@ -6,9 +6,10 @@ use rover_auth::external_token::ExternalAccessToken;
 
 /// Opt-in, short-lived capture for deliberate identity credential unmasking.
 ///
-/// Use a fresh capture for each identity lookup, and inspect it only after that lookup
-/// succeeds. It observes reads made by authentication, never supplies credentials to it,
-/// and does not reread the file after the server has answered.
+/// Use a fresh capture for each identity lookup, and read it with [`Self::take_for`], which
+/// yields the token only for a successful lookup. It observes reads made by authentication,
+/// never supplies credentials to it, and does not reread the file after the server has
+/// answered.
 /// Clones share one slot; never share a capture between overlapping lookups.
 #[derive(Clone, Default)]
 pub struct ExternalTokenCapture(Arc<Mutex<Option<ExternalAccessToken>>>);
