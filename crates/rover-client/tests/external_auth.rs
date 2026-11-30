@@ -256,6 +256,9 @@ async fn identity_capture_keeps_the_final_attempt_token_not_a_later_file_replace
         .oneshot(GraphQLRequest::<ExternalQuery>::new(json!({})))
         .await;
 
+    assert_that!(result.as_ref().map_err(|error| error.to_string()))
+        .is_ok()
+        .is_equal_to(&json!({"value": "accepted"}));
     assert_that!(format!("{capture:?}"))
         .is_equal_to("ExternalTokenCapture([REDACTED])".to_string());
     assert_that!(capture
@@ -263,9 +266,6 @@ async fn identity_capture_keeps_the_final_attempt_token_not_a_later_file_replace
         .map(|token| token.secret().to_string()))
     .is_equal_to(Some(expected.to_string()));
     assert_that!(capture.take_for(&result)).is_equal_to(None);
-    assert_that!(result.map_err(|error| error.to_string()))
-        .is_ok()
-        .is_equal_to(json!({"value": "accepted"}));
     first.assert_calls(1);
     second.assert_calls(usize::from(status != 200));
 }
