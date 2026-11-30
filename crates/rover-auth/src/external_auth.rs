@@ -149,23 +149,11 @@ where
 }
 
 /// Reads and checks the token before each authentication attempt, outside the network timeout.
+#[derive(Clone)]
 struct Authenticate<S, T> {
     inner: S,
     source: T,
     policy: AuthenticationRetryPolicy,
-    // Only the initial send inherits the caller's readiness reservation.
-    network_ready: bool,
-}
-
-impl<S: Clone, T: Clone> Clone for Authenticate<S, T> {
-    fn clone(&self) -> Self {
-        Self {
-            inner: self.inner.clone(),
-            source: self.source.clone(),
-            policy: self.policy.clone(),
-            network_ready: false,
-        }
-    }
 }
 
 impl<S, T> Service<AuthenticationRequest> for Authenticate<S, T>
@@ -191,7 +179,6 @@ where
     }
 
     fn call(&mut self, attempt: AuthenticationRequest) -> Self::Future {
-        let network_ready = std::mem::take(&mut self.network_ready);
         let inner = replace_ready_service(&mut self.inner);
         let source = self.source.clone();
         let policy = self.policy.clone();
@@ -211,11 +198,8 @@ where
                 token,
                 policy,
             };
-            let response = if network_ready {
-                inner.call(attempt.request).await?
-            } else {
-                inner.ready().await?.call(attempt.request).await?
-            };
+            // Waiting again is harmless for a service that is already ready.
+            let response = inner.ready().await?.call(attempt.request).await?;
             Ok(AuthenticationResponse {
                 response,
                 token: inner.token,
@@ -338,7 +322,6 @@ where
                 inner: replace_ready_service(&mut self.inner),
                 source: self.source.clone(),
                 policy,
-                network_ready: true,
             },
         );
         let response = inner.call(AuthenticationRequest {
@@ -523,8 +506,9 @@ mod tests {
         let polls = Arc::new(AtomicU32::new(0));
         let counted_polls = polls.clone();
         let mut http = MockHttpService::new();
-        http.expect_poll_ready().times(1..=2).returning(move |_| {
-            if counted_polls.fetch_add(1, Ordering::Relaxed) == 0 {
+        // The caller's poll, then one before each send: only the resend's can fail.
+        http.expect_poll_ready().times(2..=3).returning(move |_| {
+            if counted_polls.fetch_add(1, Ordering::Relaxed) < 2 {
                 Poll::Ready(Ok(()))
             } else {
                 Poll::Ready(Err(HttpServiceError::TimedOut))
@@ -564,7 +548,7 @@ mod tests {
         }
         assert_that!(reads.load(Ordering::Relaxed)).is_equal_to(2);
         assert_that!(polls.load(Ordering::Relaxed))
-            .is_equal_to(1 + u32::from(reaches_network_readiness));
+            .is_equal_to(2 + u32::from(reaches_network_readiness));
     }
 
     #[rstest]
@@ -932,7 +916,8 @@ mod tests {
         let captured = attempts.clone();
         let mut counts = HashMap::<String, usize>::new();
         let mut http = MockHttpService::new();
-        expect_poll_ready!(http, 8);
+        // Per operation: the caller's poll, then one before each of its two sends.
+        expect_poll_ready!(http, 12);
         http.expect_call().times(8).returning(move |request| {
             let operation = request.headers()["operation"].to_str().unwrap().to_owned();
             let count = counts.entry(operation.clone()).or_default();
@@ -1037,7 +1022,7 @@ mod tests {
         });
         let mut statuses = VecDeque::from([StatusCode::UNAUTHORIZED, StatusCode::OK]);
         let mut http = MockHttpService::new();
-        expect_poll_ready!(http, 2);
+        expect_poll_ready!(http, 3);
         http.expect_call().times(2).returning(move |_| {
             ready(Ok(Response::builder()
                 .status(statuses.pop_front().unwrap())
