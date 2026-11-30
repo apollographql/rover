@@ -103,7 +103,7 @@ For JSON callers, `error.code` identifies what to correct:
 | `E074`–`E077` | File or directory ownership or permissions refused | Correct the Unix ownership and permissions described above. |
 | `E078` | Credential rejected | Renew it in the supplying application, not by logging Rover in. |
 | `E079` | Conflicting authentication inputs | Remove the conflicting credential variables. |
-| `E080` | Permission denied | Give the authenticated account access to the operation. |
+| `E080` | Permission denied | Give the authenticated account access to the operation. `rover init` also needs a user's token, so for a graph or service account token, supply a user's token instead. |
 
 ### Via the `auth` command
 
