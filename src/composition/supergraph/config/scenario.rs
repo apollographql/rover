@@ -339,6 +339,19 @@ pub async fn fed_one_pin_with_fed_two_subgraph_resolver() -> (
     Utf8PathBuf,
     TempDir,
 ) {
+    fed_two_subgraph_resolver(FederationVersion::LatestFedOne).await
+}
+
+/// See [`fed_one_pin_with_fed_two_subgraph_resolver`] for what's returned.
+pub async fn fed_two_subgraph_resolver(
+    federation_version: FederationVersion,
+) -> (
+    InitializedSupergraphConfigResolver,
+    ResolveIntrospectSubgraphFactory,
+    FetchRemoteSubgraphFactory,
+    Utf8PathBuf,
+    TempDir,
+) {
     let subgraph_scenario = sdl_subgraph_scenario(
         sdl_fed2(sdl()),
         subgraph_name(),
@@ -351,7 +364,7 @@ pub async fn fed_one_pin_with_fed_two_subgraph_resolver() -> (
 
     let supergraph_config = SupergraphConfigYaml {
         subgraphs: local_subgraphs,
-        federation_version: Some(FederationVersion::LatestFedOne),
+        federation_version: Some(federation_version),
     };
     let supergraph_config_str = serde_yaml::to_string(&supergraph_config).unwrap();
 
