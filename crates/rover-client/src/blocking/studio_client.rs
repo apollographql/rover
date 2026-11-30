@@ -85,6 +85,40 @@ pub struct StudioClient {
     external_attempt_timeout: Duration,
 }
 
+#[bon::bon]
+impl StudioClient {
+    /// Constructs a client without reading or caching the application-owned token.
+    ///
+    /// `client` must have redirects disabled so credentials cannot follow a redirect away
+    /// from the configured Platform API endpoint.
+    ///
+    /// `attempt_timeout` is the default network deadline for each external-authentication
+    /// attempt, without timing source reads. Set it from the caller's configured network
+    /// timeout; explicit operation-specific timeouts take precedence.
+    #[builder(finish_fn = build)]
+    pub fn external(
+        source: ExternalTokenSource,
+        graphql_endpoint: &str,
+        version: &str,
+        is_sudo: bool,
+        client: ReqwestClient,
+        retry_period: Duration,
+        #[builder(default = DEFAULT_ATTEMPT_TIMEOUT)] attempt_timeout: Duration,
+    ) -> StudioClient {
+        StudioClient {
+            external_attempt_timeout: attempt_timeout,
+            ..Self::with_credential(
+                StudioCredential::External(source),
+                graphql_endpoint,
+                version,
+                is_sudo,
+                client,
+                retry_period,
+            )
+        }
+    }
+}
+
 impl StudioClient {
     /// Construct a new [StudioClient] from an `api_key`, a `uri`, and a `version`.
     /// For use in Rover, the `uri` is usually going to be to Apollo Studio
@@ -98,30 +132,6 @@ impl StudioClient {
     ) -> StudioClient {
         Self::with_credential(
             StudioCredential::Stored(credential),
-            graphql_endpoint,
-            version,
-            is_sudo,
-            client,
-            retry_period,
-        )
-    }
-
-    /// Constructs a client without reading or caching the application-owned token.
-    ///
-    /// `client` must have redirects disabled so credentials cannot follow a redirect away
-    /// from the configured Platform API endpoint.
-    /// Set [`Self::with_external_attempt_timeout`] from the caller's configured network
-    /// timeout when it differs from the conservative 30-second default.
-    pub fn new_external(
-        source: ExternalTokenSource,
-        graphql_endpoint: &str,
-        version: &str,
-        is_sudo: bool,
-        client: ReqwestClient,
-        retry_period: Duration,
-    ) -> StudioClient {
-        Self::with_credential(
-            StudioCredential::External(source),
             graphql_endpoint,
             version,
             is_sudo,
@@ -151,13 +161,6 @@ impl StudioClient {
             trace_id,
             external_attempt_timeout: DEFAULT_ATTEMPT_TIMEOUT,
         }
-    }
-
-    /// Sets the default external-authentication network deadline, without timing source reads.
-    /// Explicit operation-specific timeouts take precedence.
-    pub const fn with_external_attempt_timeout(mut self, timeout: Duration) -> Self {
-        self.external_attempt_timeout = timeout;
-        self
     }
 
     /// Sends `trace_id` on this client's requests instead of the process's own trace ID, so a

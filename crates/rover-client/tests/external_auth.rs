@@ -102,21 +102,24 @@ impl TokenFile {
     }
 
     fn client(&self, server: &MockServer) -> StudioClient {
-        self.client_at(&server.url("/graphql"))
+        self.client_at(&server.url("/graphql"), None)
     }
 
-    fn client_at(&self, endpoint: &str) -> StudioClient {
-        StudioClient::new_external(
-            self.source(ExternalTokenOrigin::Option),
-            endpoint,
-            "test-version",
-            true,
-            reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .unwrap(),
-            Duration::from_secs(2),
-        )
+    fn client_at(&self, endpoint: &str, attempt_timeout: Option<Duration>) -> StudioClient {
+        StudioClient::external()
+            .source(self.source(ExternalTokenOrigin::Option))
+            .graphql_endpoint(endpoint)
+            .version("test-version")
+            .is_sudo(true)
+            .client(
+                reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .unwrap(),
+            )
+            .retry_period(Duration::from_secs(2))
+            .maybe_attempt_timeout(attempt_timeout)
+            .build()
     }
 }
 
@@ -403,14 +406,14 @@ fn construction_and_headers_do_not_read_the_source_or_embed_a_credential(
     #[case] origin: ExternalTokenOrigin,
 ) {
     std::fs::remove_file(&token_file.path).unwrap();
-    let client = StudioClient::new_external(
-        token_file.source(origin),
-        "https://platform.example/graphql",
-        "test-version",
-        false,
-        reqwest::Client::new(),
-        Duration::ZERO,
-    );
+    let client = StudioClient::external()
+        .source(token_file.source(origin))
+        .graphql_endpoint("https://platform.example/graphql")
+        .version("test-version")
+        .is_sudo(false)
+        .client(reqwest::Client::new())
+        .retry_period(Duration::ZERO)
+        .build();
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert("apollographql-client-name", "rover-client".parse().unwrap());
     headers.insert(
@@ -591,13 +594,14 @@ async fn truncated_response_bodies_follow_the_status_and_retry_rules(
         }
         Ok::<_, std::io::Error>(())
     };
-    let client = token_file
-        .client_at(&endpoint)
-        .with_external_attempt_timeout(if slow_body {
+    let client = token_file.client_at(
+        &endpoint,
+        Some(if slow_body {
             Duration::from_millis(50)
         } else {
             Duration::from_secs(2)
-        });
+        }),
+    );
 
     let result = tokio::time::timeout(Duration::from_secs(3), async {
         let operation = transport.execute(&client);
