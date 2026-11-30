@@ -6028,6 +6028,7 @@ dependencies = [
  "humantime",
  "hyper",
  "indoc",
+ "insta",
  "itertools 0.15.0",
  "mockall",
  "pretty_assertions",

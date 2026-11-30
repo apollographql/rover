@@ -248,9 +248,11 @@ async fn errors_cannot_reflect_the_external_credential(
         _ => "Service error",
     };
     assert_that!(error.to_string()).is_equal_to(expected_message.to_string());
-    assert_that!(format!("{error:?}").contains("[REDACTED]")).is_equal_to(true);
-    assert_that!(error.to_string().contains(token)).is_equal_to(false);
     assert_that!(format!("{error:?}").contains(token)).is_equal_to(false);
+    insta::assert_snapshot!(
+        format!("reflected_credential_debug_{transport:?}_{partial_data}"),
+        format!("{error:#?}")
+    );
     response.assert_calls(1);
 }
 

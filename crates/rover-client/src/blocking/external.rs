@@ -90,6 +90,8 @@ impl<S> RedactReflectedToken<S> {
                     .into_iter()
                     .map(|(key, mut value)| {
                         Self::redact(&mut value, token);
+                        // Keys that differ only by the token collapse into one, keeping the
+                        // last value. Losing one is acceptable in an error diagnostic.
                         (key.replace(token.secret(), "[REDACTED]"), value)
                     })
                     .collect();
@@ -121,6 +123,9 @@ where
             };
             let Ok(collected) = response.body().clone().collect().await;
             let bytes = collected.to_bytes();
+            // A body that doesn't match the GraphQL error shape passes through unredacted.
+            // That stays safe only because a later decode failure reports neither the body
+            // nor serde's message; keep those diagnostics body-free if this changes.
             let Some(errors) = serde_json::from_slice::<Errors>(&bytes)
                 .ok()
                 .and_then(|body| body.errors)
