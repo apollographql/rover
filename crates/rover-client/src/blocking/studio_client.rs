@@ -423,8 +423,10 @@ impl StudioClient {
 
     /// Observes the actual external token for an explicitly unmasked identity lookup.
     ///
-    /// Make a fresh `capture` for each lookup and expose it only after success. Ordinary
-    /// operations must use the non-capturing constructors. Stored credentials are unchanged.
+    /// Make a fresh `capture` for each lookup and read it with
+    /// [`ExternalTokenCapture::take_for`], which yields the token only for a successful lookup.
+    /// Ordinary operations must use the non-capturing constructors. Stored credentials are
+    /// unchanged.
     pub fn studio_graphql_service_with_external_token_capture(
         &self,
         capture: ExternalTokenCapture,
