@@ -223,16 +223,87 @@ async fn identity_capture_keeps_the_final_attempt_token_not_a_later_file_replace
         .oneshot(GraphQLRequest::<ExternalQuery>::new(json!({})))
         .await;
 
+    assert_that!(format!("{capture:?}"))
+        .is_equal_to("ExternalTokenCapture([REDACTED])".to_string());
+    assert_that!(capture
+        .take_for(&result)
+        .map(|token| token.secret().to_string()))
+    .is_equal_to(Some(expected.to_string()));
+    assert_that!(capture.take_for(&result)).is_equal_to(None);
     assert_that!(result.map_err(|error| error.to_string()))
         .is_ok()
         .is_equal_to(json!({"value": "accepted"}));
-    assert_that!(format!("{capture:?}"))
-        .is_equal_to("ExternalTokenCapture([REDACTED])".to_string());
-    assert_that!(capture.take().map(|token| token.secret().to_string()))
-        .is_equal_to(Some(expected.to_string()));
-    assert_that!(capture.take()).is_equal_to(None);
     first.assert_calls(1);
     second.assert_calls(usize::from(status != 200));
+}
+
+#[rstest]
+#[case::unchanged_rejection(401, json!({}))]
+#[case::permission_denied(403, json!({}))]
+#[case::graphql_error(200, json!({"data": null, "errors": [{"message": "lookup failed"}]}))]
+#[tokio::test]
+async fn a_failed_identity_lookup_never_yields_the_captured_token(
+    token_file: TokenFile,
+    #[case] status: u16,
+    #[case] body: Value,
+) {
+    let server = MockServer::start_async().await;
+    let lookup = server.mock(|when, then| {
+        when.method(POST).header("authorization", "Bearer A");
+        then.status(status).json_body(body);
+    });
+    let capture = ExternalTokenCapture::default();
+    let service = token_file
+        .client(&server)
+        .studio_graphql_service_with_external_token_capture(capture.clone(), Duration::from_secs(2))
+        .unwrap();
+
+    let result = service
+        .oneshot(GraphQLRequest::<ExternalQuery>::new(json!({})))
+        .await;
+
+    assert_that!(result.as_ref().map(|_| ())).is_err();
+    assert_that!(capture.take_for(&result)).is_equal_to(None);
+    assert_that!(capture.take_for(&Ok::<(), ()>(()))).is_equal_to(None);
+    lookup.assert_calls(1);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_stored_credential_lookup_does_not_populate_the_capture() {
+    let server = MockServer::start_async().await;
+    let lookup = server.mock(|when, then| {
+        when.method(POST)
+            .header("x-api-key", "service:graph:stored");
+        then.status(200)
+            .json_body(json!({"data": {"value": "accepted"}}));
+    });
+    let client = StudioClient::new(
+        houston::Credential {
+            api_key: "service:graph:stored".to_string(),
+            origin: houston::CredentialOrigin::EnvVar,
+            expires_at: None,
+        },
+        &server.url("/graphql"),
+        "test-version",
+        false,
+        reqwest::Client::new(),
+        Duration::from_secs(2),
+    );
+    let capture = ExternalTokenCapture::default();
+    let service = client
+        .studio_graphql_service_with_external_token_capture(capture.clone(), Duration::from_secs(2))
+        .unwrap();
+
+    let result = service
+        .oneshot(GraphQLRequest::<ExternalQuery>::new(json!({})))
+        .await;
+
+    assert_that!(capture.take_for(&result)).is_equal_to(None);
+    assert_that!(result.map_err(|error| error.to_string()))
+        .is_ok()
+        .is_equal_to(json!({"value": "accepted"}));
+    lookup.assert_calls(1);
 }
 
 #[rstest]

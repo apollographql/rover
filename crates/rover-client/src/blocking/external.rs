@@ -20,16 +20,18 @@ impl std::fmt::Debug for ExternalTokenCapture {
 }
 
 impl ExternalTokenCapture {
-    /// Removes the last observed token, which authenticates the final attempt on success.
+    /// Removes the last observed token if `result`, the lookup's outcome, is a success.
     ///
-    /// The caller must check that its lookup succeeded before calling this: observing a
-    /// source read does not prove the server accepted the token. Stored-credential services
-    /// do not populate the capture.
-    pub fn take(&self) -> Option<ExternalAccessToken> {
-        self.0
+    /// Observing a source read does not prove the server accepted the token, so a failed
+    /// lookup only clears the capture. On success, the token is the one that authenticated
+    /// the final attempt. Stored-credential services do not populate the capture.
+    pub fn take_for<T, E>(&self, result: &Result<T, E>) -> Option<ExternalAccessToken> {
+        let token = self
+            .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
+            .take();
+        result.is_ok().then_some(token).flatten()
     }
 
     pub(super) fn observe(&self, token: ExternalAccessToken) -> ExternalAccessToken {
