@@ -33,11 +33,10 @@ pub enum AuthCommand {
 }
 
 impl Auth {
+    /// `whoami` reports the identity of the stored credential, so it never uses an
+    /// application-supplied token.
     pub(crate) const fn can_authenticate(&self) -> bool {
-        matches!(
-            self.command,
-            AuthCommand::Whoami(_) | AuthCommand::Grants(_)
-        )
+        matches!(self.command, AuthCommand::Grants(_))
     }
 
     /// The OAuth settings this invocation's subcommand sends a request to -
@@ -75,7 +74,15 @@ impl Auth {
                     .run(client_config.config, oauth_config, profile)
                     .await
             }
-            AuthCommand::Whoami(command) => command.run(client_config, oauth_config, profile).await,
+            AuthCommand::Whoami(command) => {
+                command
+                    .run(
+                        client_config.with_external_authentication(None),
+                        oauth_config,
+                        profile,
+                    )
+                    .await
+            }
             AuthCommand::Grants(command) => {
                 command
                     .run(

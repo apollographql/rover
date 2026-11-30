@@ -395,7 +395,7 @@ impl Rover {
     }
 
     pub async fn run(&self) -> RoverResult<()> {
-        self.external_token_source();
+        self.anchor_external_token_source();
         // A `rover dev` `.env` has already been loaded, by `run_from_args`, ahead of
         // anything that reads an environment variable: the arguments, and the telemetry
         // session below.
@@ -460,7 +460,7 @@ impl Rover {
     }
 
     pub async fn execute_command(&self) -> RoverResult<RoverOutput> {
-        self.external_token_source();
+        self.anchor_external_token_source();
         if self.command.can_authenticate()
             && let Some(selection) = self.external_authentication()?
         {
@@ -683,7 +683,7 @@ impl Rover {
     /// Keep what clap matched on the command line, for telemetry.
     pub(crate) fn with_arg_matches(mut self, matches: clap::ArgMatches) -> Self {
         self.arg_matches = Some(matches);
-        self.external_token_source();
+        self.anchor_external_token_source();
         self
     }
 
@@ -702,6 +702,12 @@ impl Rover {
                 ExternalTokenSource::new(path, origin)
             })
         })
+    }
+
+    /// Resolves the token-file location now, so a relative path is anchored to the initial
+    /// working directory before anything changes it.
+    fn anchor_external_token_source(&self) {
+        self.external_token_source();
     }
 
     fn external_authentication(&self) -> RoverResult<Option<ExternalAuthentication>> {
