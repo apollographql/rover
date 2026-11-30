@@ -60,7 +60,7 @@ The file itself must not be a symbolic link; symbolic links in parent directorie
 
 These checks also apply on mounted and FUSE filesystems. For example, a mount that reports every file as mode `777` is refused. Choose a location that reports acceptable ownership and permissions, even if the filesystem emulates those values.
 
-Windows applies the file-type, symbolic-link, size, and same-file checks, but not the Unix ownership and permission checks. Rover doesn't verify Windows ACLs; the application is responsible for protecting the file.
+Windows applies the file-type, symbolic-link, and size checks to the same open file Rover reads, but not the Unix ownership and permission checks. Rover doesn't verify Windows ACLs; the application is responsible for protecting the file.
 
 #### Rotation and application ownership
 
@@ -82,11 +82,13 @@ Keep the token on the same account for the lifetime of each Rover process. Rover
 
 </Caution>
 
-After HTTP 401 or 406, Rover rereads the file once and resends the same request once only if the token changed. An unchanged token or second rejection fails immediately; Rover never waits for a replacement. A body-level authentication rejection is not replayed, and HTTP 403 remains a permission failure. Existing transient-retry rules are otherwise unchanged.
+After HTTP 401 or 406, Rover rereads the file once and resends the same request once only if the token changed. An unchanged token or second rejection fails immediately; Rover never waits for a replacement. If the API reports an authentication error in the response body instead of an HTTP status, Rover doesn't retry. HTTP 403 is a permission failure.
 
 A missing, invalid, insecure, or unreadable source prevents the affected attempt without falling back to a profile credential or login. Commands that already continue after independent operation failures may use a repaired source on their next operation. The external token is not added to introspection, plugin downloads, OAuth requests, telemetry, or unrelated subprocesses.
 
-Both identity commands use the Platform API, report `--access-token-file` or `APOLLO_ACCESS_TOKEN_FILE` as the origin, and redact the token as `[REDACTED]`. They don't infer its grant type or require OAuth userinfo. Passing `--insecure-unmask-key` shows only the token used by the successful lookup. See the [external identity JSON fields](/rover/commands/auth#auth-whoami) before adapting scripts that read API-key or stored-login output. `rover auth login` and `rover auth logout` still manage the selected profile independently and leave the external source untouched.
+`rover auth whoami` and `rover config whoami` report the identity behind the token; see [`auth whoami`](/rover/commands/auth#auth-whoami) for the output. `rover auth login` and `rover auth logout` still manage the selected profile independently and leave the external source untouched.
+
+#### Error codes
 
 For JSON callers, `error.code` identifies what to correct:
 
