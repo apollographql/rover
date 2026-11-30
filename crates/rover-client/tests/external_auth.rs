@@ -128,6 +128,41 @@ fn external_auth_error(error: &RoverClientError) -> Option<ExternalAuthError> {
     }
 }
 
+#[rstest]
+#[tokio::test]
+async fn the_external_token_only_reaches_the_configured_platform_api(token_file: TokenFile) {
+    let platform = MockServer::start_async().await;
+    let authorized = platform.mock(|when, then| {
+        when.method(POST)
+            .path("/graphql")
+            .header("authorization", "Bearer A");
+        then.status(200);
+    });
+    let elsewhere = MockServer::start_async().await;
+    let leaked = elsewhere.mock(|_, then| {
+        then.status(200);
+    });
+
+    let response = token_file
+        .client(&platform)
+        .authenticated_http_service(Duration::from_secs(2))
+        .unwrap()
+        .oneshot(
+            http::Request::builder()
+                .method(http::Method::POST)
+                .uri(elsewhere.url("/graphql"))
+                .body(rover_http::Full::default())
+                .unwrap(),
+        )
+        .await;
+
+    assert_that!(response.map(|response| response.status().as_u16()))
+        .is_ok()
+        .is_equal_to(200);
+    authorized.assert_calls(1);
+    leaked.assert_calls(0);
+}
+
 #[fixture]
 fn token_file() -> TokenFile {
     let directory = tempfile::tempdir().unwrap();
