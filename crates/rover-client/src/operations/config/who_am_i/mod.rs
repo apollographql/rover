@@ -10,7 +10,7 @@ pub use service::{WhoAmI, WhoAmIError, WhoAmIRequest};
 use crate::blocking::StudioCredentialOrigin;
 
 /// Conservative bound for a small identity query, in the absence of observed latency data.
-pub const DEFAULT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
+pub const WHO_AM_I_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(GraphQLQuery)]
 #[graphql(
