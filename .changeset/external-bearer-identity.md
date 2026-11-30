@@ -4,8 +4,10 @@ breaking: false
 authors: [dotdat]
 ---
 
-Report application-supplied credentials in both identity commands
+Show the identity behind an application-supplied token in `whoami`
 
-`rover auth whoami` and `rover config whoami` use the current token file for a
-Platform API identity lookup in CI without a stored login or OAuth userinfo request.
-Tokens are fully redacted unless `--insecure-unmask-key` is explicitly requested.
+`rover auth whoami` and `rover config whoami` now work in CI with only
+`--access-token-file` or `APOLLO_ACCESS_TOKEN_FILE`; no stored login is needed.
+The output uses the same `key_type`, `user_id`, `graph_id`, and `graph_title` fields
+as other `whoami` output, and shows the token as `[REDACTED]` unless you pass
+`--insecure-unmask-key`.

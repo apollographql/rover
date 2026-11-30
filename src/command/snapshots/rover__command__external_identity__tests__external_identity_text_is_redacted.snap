@@ -3,9 +3,9 @@ source: src/command/external_identity.rs
 expression: text
 ---
 ┌──────────────┬─────────────────────┐
-│ Actor Type   ┆ User                │
+│ Key Type     ┆ User                │
 ├╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤
-│ Identity ID  ┆ account-id          │
+│ User ID      ┆ account-id          │
 ├╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤
 │ Origin       ┆ --access-token-file │
 ├╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤

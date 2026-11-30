@@ -277,8 +277,8 @@ fn external_auth_selection_preserves_provenance_and_empty_locations(
 #[case::diagnostic(&["config", "show"][..], false)]
 #[case::login(&["auth", "login"][..], false)]
 #[case::logout(&["auth", "logout"][..], false)]
-#[case::identity(&["auth", "whoami"][..], false)]
-#[case::legacy_identity(&["config", "whoami"][..], false)]
+#[case::identity(&["auth", "whoami"][..], true)]
+#[case::legacy_identity(&["config", "whoami"][..], true)]
 #[case::graph(&["graph", "fetch", "example@current"][..], true)]
 #[case::introspection(&["graph", "introspect", "http://localhost:1234"][..], false)]
 #[case::subgraph_introspection(&["subgraph", "introspect", "http://localhost:1234"][..], false)]
@@ -289,44 +289,6 @@ fn external_auth_warns_only_for_commands_that_can_authenticate(
     #[case] expected: bool,
 ) {
     assert_that!(external_context.rover(args).command.can_authenticate()).is_equal_to(expected);
-}
-
-#[rstest]
-#[case::auth(&["auth", "whoami"][..])]
-#[case::config(&["config", "whoami"][..])]
-#[tokio::test]
-async fn whoami_reports_the_stored_credential_and_ignores_the_token_file(
-    external_context: ExternalContext,
-    #[case] command: &[&str],
-) {
-    let server = MockServer::start_async().await;
-    let bearer = server.mock(|when, _| {
-        when.header_exists("authorization");
-    });
-    let stored = server.mock(|when, then| {
-        when.path("/graphql")
-            .header("x-api-key", "service:graph:stored");
-        then.status(200)
-            .json_body(serde_json::json!({"data": {"me": null}}));
-    });
-    let registry = server.url("/graphql");
-    let mut args = vec![
-        "--access-token-file",
-        external_context.token.to_str().unwrap(),
-        "--registry-url",
-        &registry,
-    ];
-    args.extend_from_slice(command);
-    let mut rover = external_context.rover(&args);
-    rover
-        .insert_env_var(RoverEnvKey::Key, "service:graph:stored")
-        .unwrap();
-
-    // The stored key has no identity here, so the command fails after the request.
-    let _ = rover.execute_command().await;
-
-    stored.assert_calls(1);
-    bearer.assert_calls(0);
 }
 
 #[rstest]

@@ -5,9 +5,10 @@ expression: json
 {
   "json_version": "1",
   "data": {
-    "actor_type": "User",
-    "id": "external-account",
+    "key_type": "User",
+    "graph_id": null,
     "graph_title": null,
+    "user_id": "external-account",
     "origin": "APOLLO_ACCESS_TOKEN_FILE",
     "access_token": "[REDACTED]",
     "success": true

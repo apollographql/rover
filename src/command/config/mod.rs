@@ -45,10 +45,8 @@ pub enum Command {
 }
 
 impl Config {
-    /// `config whoami` reports the identity of the stored credential, so no subcommand here
-    /// uses an application-supplied token.
     pub(crate) const fn can_authenticate(&self) -> bool {
-        false
+        matches!(self.command, Command::Whoami(_))
     }
 
     /// `client_config` (and the network calls resolving it - the OAuth
@@ -78,10 +76,7 @@ impl Config {
             Command::Whoami(command) => {
                 command
                     .run(
-                        rover
-                            .get_client_config()
-                            .await?
-                            .with_external_authentication(None),
+                        rover.get_client_config().await?,
                         profile,
                         &rover_print::print::stderr::default(),
                     )

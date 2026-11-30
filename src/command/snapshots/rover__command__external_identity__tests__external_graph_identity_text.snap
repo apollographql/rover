@@ -3,9 +3,9 @@ source: src/command/external_identity.rs
 expression: text
 ---
 ┌──────────────┬─────────────────────┐
-│ Actor Type   ┆ Graph               │
+│ Key Type     ┆ Graph               │
 ├╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤
-│ Identity ID  ┆ graph-id            │
+│ Graph ID     ┆ graph-id            │
 ├╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤
 │ Graph Title  ┆ Graph title         │
 ├╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤

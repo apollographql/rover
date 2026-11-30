@@ -6,9 +6,10 @@ expression: "vec![JsonOutput::from(&a), JsonOutput::from(&b)]"
   {
     "json_version": "1",
     "data": {
-      "actor_type": "User",
-      "id": "account-a",
+      "key_type": "User",
+      "graph_id": null,
       "graph_title": null,
+      "user_id": "account-a",
       "origin": "--access-token-file",
       "access_token": "[REDACTED]",
       "success": true
@@ -18,9 +19,10 @@ expression: "vec![JsonOutput::from(&a), JsonOutput::from(&b)]"
   {
     "json_version": "1",
     "data": {
-      "actor_type": "User",
-      "id": "account-b",
+      "key_type": "User",
+      "graph_id": null,
       "graph_title": null,
+      "user_id": "account-b",
       "origin": "--access-token-file",
       "access_token": "[REDACTED]",
       "success": true

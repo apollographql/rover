@@ -3,7 +3,7 @@ use rover_client::{
     RoverClientError,
     blocking::ExternalTokenCapture,
     operations::config::who_am_i::{
-        DEFAULT_ATTEMPT_TIMEOUT, RegistryIdentity, WhoAmI, WhoAmIRequest,
+        Actor, RegistryIdentity, WHO_AM_I_ATTEMPT_TIMEOUT, WhoAmI, WhoAmIRequest,
     },
 };
 use rover_std::Style;
@@ -50,13 +50,16 @@ impl ExternalIdentityOutput {
         let service = match &capture {
             Some(capture) => client.studio_graphql_service_with_external_token_capture(
                 capture.clone(),
-                DEFAULT_ATTEMPT_TIMEOUT,
+                WHO_AM_I_ATTEMPT_TIMEOUT,
             )?,
-            None => client.studio_graphql_service_with_attempt_timeout(DEFAULT_ATTEMPT_TIMEOUT)?,
+            None => client.studio_graphql_service_with_attempt_timeout(WHO_AM_I_ATTEMPT_TIMEOUT)?,
         };
-        let identity = WhoAmI::new(service)
+        let result = WhoAmI::new(service)
             .oneshot(WhoAmIRequest::new(client.get_credential_origin()))
-            .await
+            .await;
+        // Read before the error is reported: a failed lookup only clears the capture.
+        let captured = capture.map(|capture| capture.take_for(&result));
+        let identity = result
             // Both a missing identity and a body-level rejection arrive as an invalid key.
             .map_err(|error| match RoverClientError::from(error) {
                 RoverClientError::InvalidKey => {
@@ -64,18 +67,34 @@ impl ExternalIdentityOutput {
                 }
                 error => crate::RoverError::from(error),
             })?;
-        let unmasked_token = capture
-            .map(|capture| {
-                capture
-                    .take()
-                    .ok_or(ExternalIdentityError::MissingCapturedToken)
-            })
+        let unmasked_token = captured
+            .map(|token| token.ok_or(ExternalIdentityError::MissingCapturedToken))
             .transpose()?;
         Ok(Self {
             identity,
             origin,
             unmasked_token,
         })
+    }
+
+    /// The graph's ID, reported like the stored-credential identity output.
+    fn graph_id(&self) -> Option<&str> {
+        matches!(self.identity.key_actor_type, Actor::GRAPH).then_some(self.identity.id.as_str())
+    }
+
+    fn graph_title(&self) -> Option<&str> {
+        matches!(self.identity.key_actor_type, Actor::GRAPH)
+            .then_some(self.identity.graph_title.as_deref())
+            .flatten()
+    }
+
+    /// The user or service account's ID, reported like the stored-credential identity output.
+    fn user_id(&self) -> Option<&str> {
+        matches!(
+            self.identity.key_actor_type,
+            Actor::USER | Actor::SERVICE_ACCOUNT
+        )
+        .then_some(self.identity.id.as_str())
     }
 
     fn access_token(&self) -> &str {
@@ -89,15 +108,17 @@ impl CliOutput for ExternalIdentityOutput {
     fn text(&self) -> String {
         let mut table = table::get_table();
         table.add_row(vec![
-            Style::WhoAmIKey.paint("Actor Type"),
+            Style::WhoAmIKey.paint("Key Type"),
             self.identity.key_actor_type.to_string(),
         ]);
-        table.add_row(vec![
-            &Style::WhoAmIKey.paint("Identity ID"),
-            &self.identity.id,
-        ]);
-        if let Some(title) = &self.identity.graph_title {
+        if let Some(graph_id) = self.graph_id() {
+            table.add_row(vec![&Style::WhoAmIKey.paint("Graph ID"), graph_id]);
+        }
+        if let Some(title) = self.graph_title() {
             table.add_row(vec![&Style::WhoAmIKey.paint("Graph Title"), title]);
+        }
+        if let Some(user_id) = self.user_id() {
+            table.add_row(vec![&Style::WhoAmIKey.paint("User ID"), user_id]);
         }
         table.add_row(vec![&Style::WhoAmIKey.paint("Origin"), &self.origin]);
         table.add_row(vec![
@@ -109,9 +130,10 @@ impl CliOutput for ExternalIdentityOutput {
 
     fn json(&self) -> Result<serde_json::Value, serde_json::Error> {
         Ok(serde_json::json!({
-            "actor_type": self.identity.key_actor_type.to_string(),
-            "id": self.identity.id,
-            "graph_title": self.identity.graph_title,
+            "key_type": self.identity.key_actor_type.to_string(),
+            "graph_id": self.graph_id(),
+            "graph_title": self.graph_title(),
+            "user_id": self.user_id(),
             "origin": self.origin,
             "access_token": self.access_token(),
         }))
@@ -146,6 +168,21 @@ mod tests {
     fn external_identity_json_uses_the_standard_envelope(output: ExternalIdentityOutput) {
         let output = RoverOutput::CliOutput(Box::new(output));
         insta::assert_json_snapshot!(JsonOutput::from(&output));
+    }
+
+    #[rstest]
+    fn a_service_account_identity_reports_a_user_id(mut output: ExternalIdentityOutput) {
+        output.identity.key_actor_type = Actor::SERVICE_ACCOUNT;
+        output.identity.id = "service-account-id".to_string();
+
+        assert_that!(output.json().unwrap()).is_equal_to(serde_json::json!({
+            "key_type": Actor::SERVICE_ACCOUNT.to_string(),
+            "graph_id": null,
+            "graph_title": null,
+            "user_id": "service-account-id",
+            "origin": "--access-token-file",
+            "access_token": "[REDACTED]",
+        }));
     }
 
     #[rstest]
