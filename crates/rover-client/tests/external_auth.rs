@@ -271,14 +271,19 @@ async fn identity_capture_keeps_the_final_attempt_token_not_a_later_file_replace
 }
 
 #[rstest]
-#[case::unchanged_rejection(401, json!({}))]
-#[case::permission_denied(403, json!({}))]
-#[case::graphql_error(200, json!({"data": null, "errors": [{"message": "lookup failed"}]}))]
+#[case::unchanged_rejection(401, json!({}), "Rejected")]
+#[case::permission_denied(403, json!({}), "PermissionDenied")]
+#[case::graphql_error(
+    200,
+    json!({"data": null, "errors": [{"message": "lookup failed"}]}),
+    "No data field provided"
+)]
 #[tokio::test]
 async fn a_failed_identity_lookup_never_yields_the_captured_token(
     token_file: TokenFile,
     #[case] status: u16,
     #[case] body: Value,
+    #[case] expected_failure: &str,
 ) {
     let server = MockServer::start_async().await;
     let lookup = server.mock(|when, then| {
@@ -295,7 +300,16 @@ async fn a_failed_identity_lookup_never_yields_the_captured_token(
         .oneshot(GraphQLRequest::<ExternalQuery>::new(json!({})))
         .await;
 
-    assert_that!(result.as_ref().map(|_| ())).is_err();
+    // A status failure is reported as the external authentication error behind it.
+    let failure = match &result {
+        Err(GraphQLServiceError::UpstreamService(source)) => source
+            .downcast_ref::<HttpServiceError>()
+            .and_then(|error| <&ExternalAuthError>::try_from(error).ok())
+            .map(|error| format!("{error:?}")),
+        Err(error) => Some(error.to_string()),
+        Ok(_) => None,
+    };
+    assert_that!(failure).is_equal_to(Some(expected_failure.to_string()));
     assert_that!(capture.take_for(&result)).is_equal_to(None);
     assert_that!(capture.take_for(&Ok::<(), ()>(()))).is_equal_to(None);
     lookup.assert_calls(1);
