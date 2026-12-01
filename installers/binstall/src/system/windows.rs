@@ -1,6 +1,6 @@
 // most of this code is taken wholesale from this:
 // https://github.com/rust-lang/rustup/blob/main/src/cli/self_update/windows.rs
-use windows_registry::{CURRENT_USER, HSTRING, Key};
+use windows_registry::{Key, CURRENT_USER, HSTRING};
 use windows_result::WIN32_ERROR;
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA};
 
@@ -79,7 +79,7 @@ fn apply_new_path(new_path: HSTRING) -> Result<(), InstallerError> {
     use windows_sys::Win32::{
         Foundation::{LPARAM, WPARAM},
         UI::WindowsAndMessaging::{
-            HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutA, WM_SETTINGCHANGE,
+            SendMessageTimeoutA, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
         },
     };
 
