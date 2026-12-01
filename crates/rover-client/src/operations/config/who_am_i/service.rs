@@ -14,15 +14,22 @@ use crate::{blocking::StudioCredentialOrigin, RoverClientError};
 pub enum WhoAmIError {
     #[error("Invalid key")]
     InvalidKey,
+    /// Boxed because the response data it can carry makes the error large.
     #[error(transparent)]
-    GraphQL(#[from] GraphQLServiceError<<ConfigWhoAmIQuery as GraphQLQuery>::ResponseData>),
+    GraphQL(Box<GraphQLServiceError<<ConfigWhoAmIQuery as GraphQLQuery>::ResponseData>>),
+}
+
+impl From<GraphQLServiceError<<ConfigWhoAmIQuery as GraphQLQuery>::ResponseData>> for WhoAmIError {
+    fn from(error: GraphQLServiceError<<ConfigWhoAmIQuery as GraphQLQuery>::ResponseData>) -> Self {
+        Self::GraphQL(Box::new(error))
+    }
 }
 
 impl From<WhoAmIError> for RoverClientError {
     fn from(value: WhoAmIError) -> Self {
         match value {
             WhoAmIError::InvalidKey => RoverClientError::InvalidKey,
-            WhoAmIError::GraphQL(err) => err.into(),
+            WhoAmIError::GraphQL(err) => (*err).into(),
         }
     }
 }
@@ -101,14 +108,24 @@ where
                             _ => Actor::OTHER,
                         };
 
-                        let graph_title = match me.on {
-                            config_who_am_i_query::ConfigWhoAmIQueryMeOn::Graph(s) => Some(s.title),
-                            _ => None,
+                        let (graph_title, name, email) = match me.on {
+                            config_who_am_i_query::ConfigWhoAmIQueryMeOn::Graph(graph) => {
+                                (Some(graph.title), None, None)
+                            }
+                            config_who_am_i_query::ConfigWhoAmIQueryMeOn::User(user) => {
+                                (None, Some(user.name), user.email)
+                            }
+                            config_who_am_i_query::ConfigWhoAmIQueryMeOn::ServiceAccount(
+                                account,
+                            ) => (None, Some(account.name), None),
+                            _ => (None, None, None),
                         };
 
                         Ok(RegistryIdentity {
                             id: me.id,
                             graph_title,
+                            name,
+                            email,
                             key_actor_type,
                             credential_origin: req.credential_origin,
                         })
@@ -149,7 +166,8 @@ mod tests {
         let response_data: config_who_am_i_query::ResponseData = serde_json::from_value(json!({
             "me": {
               "__typename": "User",
-              "title": "SearchForTunaService",
+              "name": "Grace Hopper",
+              "email": "grace@example.com",
               "id": "gh.nobodydefinitelyhasthisusernamelol",
               "asActor": {
                 "type": "USER"
@@ -170,6 +188,8 @@ mod tests {
         let expected_identity = RegistryIdentity {
             id: "gh.nobodydefinitelyhasthisusernamelol".to_string(),
             graph_title: None,
+            name: Some("Grace Hopper".to_string()),
+            email: Some("grace@example.com".to_string()),
             key_actor_type: Actor::USER,
             credential_origin: houston::CredentialOrigin::EnvVar.into(),
         };
@@ -202,6 +222,8 @@ mod tests {
         let expected_identity = RegistryIdentity {
             id: "big-ol-graph-key-lolol".to_string(),
             graph_title: Some("GraphKeyService".to_string()),
+            name: None,
+            email: None,
             key_actor_type: Actor::GRAPH,
             credential_origin: houston::CredentialOrigin::EnvVar.into(),
         };
@@ -213,6 +235,7 @@ mod tests {
         let response_data: config_who_am_i_query::ResponseData = serde_json::from_value(json!({
             "me": {
               "__typename": "ServiceAccount",
+              "name": "ci-bot",
               "id": "service_account:babeb892-45d4-4466-91f6-01292db178cc",
               "asActor": {
                 "type": "SERVICE_ACCOUNT"
@@ -235,6 +258,8 @@ mod tests {
         let expected_identity = RegistryIdentity {
             id: "service_account:babeb892-45d4-4466-91f6-01292db178cc".to_string(),
             graph_title: None,
+            name: Some("ci-bot".to_string()),
+            email: None,
             key_actor_type: Actor::SERVICE_ACCOUNT,
             credential_origin: houston::CredentialOrigin::OauthClientCredentials.into(),
         };

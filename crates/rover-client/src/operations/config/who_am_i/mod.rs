@@ -40,6 +40,10 @@ pub(crate) type QueryVariables = config_who_am_i_query::Variables;
 pub struct RegistryIdentity {
     pub id: String,
     pub graph_title: Option<String>,
+    /// The user's or service account's display name.
+    pub name: Option<String>,
+    /// The user's email address, when the Platform API has one.
+    pub email: Option<String>,
     pub key_actor_type: Actor,
     pub credential_origin: StudioCredentialOrigin,
 }

@@ -211,6 +211,8 @@ mod tests {
             id: "123".to_string(),
             key_actor_type: actor_type,
             graph_title: Some("graph_title".to_string()),
+            name: None,
+            email: None,
             credential_origin: CredentialOrigin::EnvVar.into(),
         }
     }
