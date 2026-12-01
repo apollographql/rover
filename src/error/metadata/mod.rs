@@ -640,10 +640,6 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut file = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
         std::io::Write::write_all(&mut file, token.as_bytes()).unwrap();
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap();
         let studio = if external {
             StudioClient::external()
                 .source(ExternalTokenSource::new(
@@ -653,9 +649,10 @@ mod tests {
                 .graphql_endpoint(&server.url("/graphql"))
                 .version("test-version")
                 .is_sudo(false)
-                .client(client)
+                .client_builder(reqwest::Client::builder())
                 .retry_period(Duration::from_secs(1))
                 .build()
+                .unwrap()
         } else {
             StudioClient::new(
                 Credential {
@@ -666,7 +663,7 @@ mod tests {
                 &server.url("/graphql"),
                 "test-version",
                 false,
-                client,
+                reqwest::Client::new(),
                 Duration::from_secs(1),
             )
         };
