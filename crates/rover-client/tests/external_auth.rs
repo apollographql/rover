@@ -333,64 +333,6 @@ async fn malformed_responses_cannot_expose_the_external_token_in_error_debug(
 
 #[rstest]
 #[tokio::test]
-async fn error_redaction_preserves_data_and_marks_untrusted_headers_sensitive(
-    token_file: TokenFile,
-) {
-    use rover_http::{BodyExt, Full};
-
-    let token = "private-credential";
-    token_file.publish(token.as_bytes());
-    let server = MockServer::start_async().await;
-    let response = server.mock(|_, then| {
-        then.respond_with(move |_| {
-            http::Response::builder()
-                .header("x-reflected-credential", token)
-                .body(
-                    json!({
-                        "data": {"issued_secret": token},
-                        "errors": [{
-                            "message": format!("Rejected {token}"),
-                            "extensions": {token: [token, 42, true, null]},
-                        }],
-                    })
-                    .to_string(),
-                )
-                .unwrap()
-                .into()
-        });
-    });
-    let client = token_file.client(&server);
-
-    let received = client
-        .authenticated_http_service(Duration::from_secs(2))
-        .unwrap()
-        .oneshot(
-            http::Request::builder()
-                .uri(server.url("/graphql"))
-                .body(Full::new(bytes::Bytes::from_static(b"{}")))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    assert_that!(received.headers()["x-reflected-credential"].is_sensitive()).is_equal_to(true);
-    assert_that!(format!("{:?}", received.headers()).contains(token)).is_equal_to(false);
-    assert_that!(serde_json::from_slice::<Value>(
-        &received.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap())
-    .is_equal_to(json!({
-        "data": {"issued_secret": token},
-        "errors": [{
-            "message": "Rejected [REDACTED]",
-            "extensions": {"[REDACTED]": ["[REDACTED]", 42, true, null]},
-        }],
-    }));
-    response.assert_calls(1);
-}
-
-#[rstest]
-#[tokio::test]
 async fn a_stored_credential_lookup_does_not_populate_the_capture() {
     let server = MockServer::start_async().await;
     let lookup = server.mock(|when, then| {

@@ -185,17 +185,18 @@ mod tests {
     };
     use rover_graphql::{GraphQLRequest, GraphQLService, GraphQLServiceError};
     use rover_http::{
-        retry::RetryPolicy, test::MockHttpService, Full, HttpService, HttpServiceError,
+        retry::RetryPolicy, test::MockHttpService, BodyExt, Full, HttpService, HttpServiceError,
     };
     use rover_studio::service::{
         permission_denied::PermissionDeniedLayer, rejected_credential::RejectedCredentialLayer,
     };
     use rover_tower::{mock_service, test::MockCloneService};
     use rstest::rstest;
+    use serde_json::{json, Value};
     use speculoos::prelude::*;
     use tower::{retry::RetryLayer, ServiceBuilder, ServiceExt};
 
-    use super::ExternalTokenCapture;
+    use super::{ExternalTokenCapture, RedactReflectedToken};
     use crate::operations::config::who_am_i::{config_who_am_i_query, ConfigWhoAmIQuery};
 
     /// The token source's request; mockall needs a named type here.
@@ -357,5 +358,75 @@ mod tests {
             .is_equal_to(expected_failure.to_string());
         assert_that!(capture.take_for(&result)).is_none();
         assert_that!(capture.take_for(&Ok::<(), ()>(()))).is_none();
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn reflected_tokens_are_redacted_from_errors_but_not_data_or_headers() {
+        let token = "private-credential";
+        let mut http = MockHttpService::new();
+        http.expect_poll_ready().returning(|_| Poll::Ready(Ok(())));
+        http.expect_call().once().return_once(move |_| {
+            futures::future::ready(Ok(Response::builder()
+                .header("x-reflected-credential", token)
+                .header(http::header::CONTENT_LENGTH, "1")
+                .body(Full::new(Bytes::from(
+                    json!({
+                        "data": {"issued_secret": token},
+                        "errors": [{
+                            "message": format!("Rejected {token}"),
+                            "extensions": {token: [token, 42, true, null]},
+                        }],
+                    })
+                    .to_string(),
+                )))
+                .unwrap()))
+        });
+        let service = RedactReflectedToken::new(
+            ServiceBuilder::new()
+                .layer(ExternalAuthLayer::new(MockCloneService::new(
+                    constant_source(token),
+                )))
+                .service(MockCloneService::new(http)),
+        );
+
+        let response = service
+            .oneshot(Request::new(Full::default()))
+            .await
+            .unwrap();
+
+        // Authentication marks the untrusted headers sensitive; redaction leaves them alone.
+        assert_that!(response.headers()["x-reflected-credential"].is_sensitive()).is_equal_to(true);
+        assert_that!(response.headers().get(http::header::CONTENT_LENGTH)).is_none();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_that!(serde_json::from_slice::<Value>(&body).unwrap()).is_equal_to(json!({
+            "data": {"issued_secret": token},
+            "errors": [{
+                "message": "Rejected [REDACTED]",
+                "extensions": {"[REDACTED]": ["[REDACTED]", 42, true, null]},
+            }],
+        }));
+    }
+
+    #[rstest]
+    #[case::reflected(
+        r#"{"data": null, "errors": [{"message": "Rejected secret-token"}]}"#,
+        Some(json!({"data": null, "errors": [{"message": "Rejected [REDACTED]"}]}))
+    )]
+    #[case::not_reflected(r#"{"data": null, "errors": [{"message": "Rejected"}]}"#, None)]
+    #[case::data_only(r#"{"data": {"value": "secret-token"}}"#, None)]
+    #[case::not_graphql_errors(r#"{"errors": "secret-token"}"#, None)]
+    #[case::not_json("not json secret-token", None)]
+    fn only_errors_that_reflect_the_token_are_rewritten(
+        #[case] body: &str,
+        #[case] expected: Option<Value>,
+    ) {
+        let token = ExternalAccessToken::parse(b"secret-token").unwrap();
+
+        let redacted = RedactReflectedToken::<()>::redacted_body(body.as_bytes(), &token)
+            .unwrap()
+            .map(|bytes| serde_json::from_slice::<Value>(&bytes).unwrap());
+
+        assert_that!(redacted).is_equal_to(expected);
     }
 }
