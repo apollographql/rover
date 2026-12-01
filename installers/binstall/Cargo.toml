@@ -29,9 +29,9 @@ url = { workspace = true }
 
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-registry = "0.6"
-windows-result = "0.4"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+windows-registry = "0.101"
+windows-result = "0.101"
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 assert_fs = { workspace = true }
