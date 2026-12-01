@@ -32,7 +32,7 @@ url = { workspace = true }
 cc = "1"
 windows-registry = "0.6"
 windows-result = "0.4"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 assert_fs = { workspace = true }
