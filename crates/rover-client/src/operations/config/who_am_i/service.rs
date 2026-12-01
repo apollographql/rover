@@ -16,13 +16,7 @@ pub enum WhoAmIError {
     InvalidKey,
     /// Boxed because the response data it can carry makes the error large.
     #[error(transparent)]
-    GraphQL(Box<GraphQLServiceError<<ConfigWhoAmIQuery as GraphQLQuery>::ResponseData>>),
-}
-
-impl From<GraphQLServiceError<<ConfigWhoAmIQuery as GraphQLQuery>::ResponseData>> for WhoAmIError {
-    fn from(error: GraphQLServiceError<<ConfigWhoAmIQuery as GraphQLQuery>::ResponseData>) -> Self {
-        Self::GraphQL(Box::new(error))
-    }
+    GraphQL(#[from] Box<GraphQLServiceError<<ConfigWhoAmIQuery as GraphQLQuery>::ResponseData>>),
 }
 
 impl From<WhoAmIError> for RoverClientError {
@@ -79,7 +73,7 @@ where
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<(), Self::Error>> {
         tower::Service::<GraphQLRequest<ConfigWhoAmIQuery>>::poll_ready(&mut self.inner, cx)
-            .map_err(WhoAmIError::from)
+            .map_err(|error| WhoAmIError::from(Box::new(error)))
     }
 
     fn call(&mut self, req: WhoAmIRequest) -> Self::Future {
@@ -91,7 +85,7 @@ where
                     QueryVariables::from(req.input),
                 ))
                 .await
-                .map_err(WhoAmIError::from)
+                .map_err(|error| WhoAmIError::from(Box::new(error)))
                 .and_then(|response_data: config_who_am_i_query::ResponseData| {
                     if let Some(me) = response_data.me {
                         // GRAPH/USER are legacy API key actors; SERVICE_ACCOUNT is the actor
