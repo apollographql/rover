@@ -241,7 +241,7 @@ async fn a_stored_credential_lookup_does_not_populate_the_capture() {
         .oneshot(GraphQLRequest::<ExternalQuery>::new(json!({})))
         .await;
 
-    assert_that!(capture.take_for(&result)).is_equal_to(None);
+    assert_that!(capture.take_for(&result)).is_none();
     assert_that!(result.map_err(|error| error.to_string()))
         .is_ok()
         .is_equal_to(json!({"value": "accepted"}));

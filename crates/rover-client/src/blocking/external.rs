@@ -177,8 +177,9 @@ mod tests {
         assert_that!(capture
             .take_for(&result)
             .map(|token| token.secret().to_string()))
-        .is_equal_to(sent_tokens.last().map(|token| token.to_string()));
-        assert_that!(capture.take_for(&result)).is_equal_to(None);
+        .is_some()
+        .is_equal_to(sent_tokens.last().unwrap().to_string());
+        assert_that!(capture.take_for(&result)).is_none();
         assert_that!(sent.lock().unwrap().clone()).is_equal_to(
             sent_tokens
                 .iter()
@@ -230,8 +231,10 @@ mod tests {
             Err(error) => Some(error.to_string()),
             Ok(_) => None,
         };
-        assert_that!(failure).is_equal_to(Some(expected_failure.to_string()));
-        assert_that!(capture.take_for(&result)).is_equal_to(None);
-        assert_that!(capture.take_for(&Ok::<(), ()>(()))).is_equal_to(None);
+        assert_that!(failure)
+            .is_some()
+            .is_equal_to(expected_failure.to_string());
+        assert_that!(capture.take_for(&result)).is_none();
+        assert_that!(capture.take_for(&Ok::<(), ()>(()))).is_none();
     }
 }
