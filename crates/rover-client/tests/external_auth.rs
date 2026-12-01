@@ -225,19 +225,21 @@ async fn errors_cannot_reflect_the_external_credential(
 ) {
     let token = "credential/with+padding==";
     token_file.publish(token.as_bytes());
+    // The server echoes the token back in every error message, and in the data when present.
+    let body = json!({
+        "data": if partial_data { json!({"reflected": token}) } else { Value::Null },
+        "errors": [{
+            "message": format!("Operation failed for {token}"),
+            "extensions": {"response": {"body": {"errors": [{
+                "message": format!("Upstream refused {token}")
+            }]}}}
+        }]
+    });
     let server = MockServer::start_async().await;
     let response = server.mock(|when, then| {
         when.header("authorization", format!("Bearer {token}"));
-        then.status(200).body(
-            json!({"data": if partial_data { json!({"reflected": token}) } else { Value::Null }, "errors": [{
-                "message": format!("Operation failed for {token}"),
-                "extensions": {"response": {"body": {"errors": [{
-                    "message": format!("Upstream refused {token}")
-                }]}}}
-            }]})
-            .to_string()
-            .replace('/', "\\u002f"),
-        );
+        then.status(200)
+            .body(body.to_string().replace('/', "\\u002f"));
     });
 
     let result = transport.execute(&token_file.client(&server)).await;
@@ -249,10 +251,20 @@ async fn errors_cannot_reflect_the_external_credential(
     };
     assert_that!(error.to_string()).is_equal_to(expected_message.to_string());
     assert_that!(format!("{error:?}").contains(token)).is_equal_to(false);
-    insta::assert_snapshot!(
-        format!("reflected_credential_debug_{transport:?}_{partial_data}"),
-        format!("{error:#?}")
-    );
+    insta::with_settings!({
+        description => format!(
+            "The server echoed the test token `{token}` in its GraphQL errors (the `info` below \
+             is the response it sent). Each `[REDACTED]` in the error is where that token \
+             appeared; the error must never contain the token itself, and leaves any response \
+             data out entirely."
+        ),
+        info => &body,
+    }, {
+        insta::assert_snapshot!(
+            format!("reflected_credential_debug_{transport:?}_{partial_data}"),
+            format!("{error:#?}")
+        );
+    });
     response.assert_calls(1);
 }
 
