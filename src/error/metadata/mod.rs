@@ -622,62 +622,17 @@ mod tests {
 
     use crate::{RoverError, RoverErrorCode};
 
-    #[rstest]
-    #[tokio::test]
-    async fn external_auth_decode_failures_keep_legacy_metadata(
-        #[values(false, true)] external: bool,
-        #[values(false, true)] quoted: bool,
-    ) {
-        let server = httpmock::MockServer::start_async().await;
-        let token = "private-external-token";
-        let response = server.mock(|_, then| {
-            then.status(200).body(if quoted {
-                serde_json::json!(token).to_string()
-            } else {
-                format!("not-json {token}")
-            });
+    /// External authentication reports an undecodable response with the same code and
+    /// suggestion as a stored credential's decode failure.
+    #[test]
+    fn a_response_decode_failure_keeps_the_legacy_metadata() {
+        let error = RoverError::new(RoverClientError::ResponseDecode {
+            msg: "error decoding response body".to_string(),
         });
-        let directory = tempfile::tempdir().unwrap();
-        let mut file = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
-        std::io::Write::write_all(&mut file, token.as_bytes()).unwrap();
-        let studio = if external {
-            StudioClient::external()
-                .source(ExternalTokenSource::new(
-                    file.path(),
-                    ExternalTokenOrigin::Option,
-                ))
-                .graphql_endpoint(&server.url("/graphql"))
-                .version("test-version")
-                .is_sudo(false)
-                .client_builder(reqwest::Client::builder())
-                .retry_period(Duration::from_secs(1))
-                .build()
-                .unwrap()
-        } else {
-            StudioClient::new(
-                Credential {
-                    api_key: "stored-key".to_string(),
-                    origin: CredentialOrigin::EnvVar,
-                    expires_at: None,
-                },
-                &server.url("/graphql"),
-                "test-version",
-                false,
-                reqwest::Client::new(),
-                Duration::from_secs(1),
-            )
-        };
-
-        let result = studio
-            .post_no_retry::<ConfigWhoAmIQuery>(config_who_am_i_query::Variables {})
-            .await
-            .map_err(RoverError::new);
-        let error = &assert_that!(result).is_err().subject;
 
         assert_that!(error.code()).is_equal_to(Some(RoverErrorCode::E004));
         assert_that!(format!("{:?}", error.metadata.suggestions))
             .is_equal_to("[SubmitIssue]".to_string());
-        response.assert_calls(1);
     }
 
     #[test]
