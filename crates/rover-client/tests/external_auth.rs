@@ -111,15 +111,11 @@ impl TokenFile {
             .graphql_endpoint(endpoint)
             .version("test-version")
             .is_sudo(true)
-            .client(
-                reqwest::Client::builder()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .build()
-                    .unwrap(),
-            )
+            .client_builder(reqwest::Client::builder())
             .retry_period(Duration::from_secs(2))
             .maybe_attempt_timeout(attempt_timeout)
             .build()
+            .unwrap()
     }
 }
 
@@ -164,6 +160,43 @@ async fn the_external_token_only_reaches_the_configured_platform_api(token_file:
         .is_equal_to(200);
     authorized.assert_calls(1);
     leaked.assert_calls(0);
+}
+
+#[rstest]
+#[tokio::test]
+async fn the_external_token_never_follows_a_redirect(token_file: TokenFile) {
+    let elsewhere = MockServer::start_async().await;
+    let followed = elsewhere.mock(|_, then| {
+        then.status(200);
+    });
+    let platform = MockServer::start_async().await;
+    let redirect = platform.mock(|when, then| {
+        when.method(POST)
+            .path("/graphql")
+            .header("authorization", "Bearer A");
+        then.status(307)
+            .header("location", elsewhere.url("/graphql"));
+    });
+
+    // The caller's builder keeps reqwest's default policy, which follows redirects.
+    let response = token_file
+        .client(&platform)
+        .authenticated_http_service(Duration::from_secs(2))
+        .unwrap()
+        .oneshot(
+            http::Request::builder()
+                .method(http::Method::POST)
+                .uri(platform.url("/graphql"))
+                .body(rover_http::Full::default())
+                .unwrap(),
+        )
+        .await;
+
+    assert_that!(response.map(|response| response.status().as_u16()))
+        .is_ok()
+        .is_equal_to(307);
+    redirect.assert_calls(1);
+    followed.assert_calls(0);
 }
 
 #[fixture]
@@ -411,9 +444,10 @@ fn construction_and_headers_do_not_read_the_source_or_embed_a_credential(
         .graphql_endpoint("https://platform.example/graphql")
         .version("test-version")
         .is_sudo(false)
-        .client(reqwest::Client::new())
+        .client_builder(reqwest::Client::builder())
         .retry_period(Duration::ZERO)
-        .build();
+        .build()
+        .unwrap();
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert("apollographql-client-name", "rover-client".parse().unwrap());
     headers.insert(

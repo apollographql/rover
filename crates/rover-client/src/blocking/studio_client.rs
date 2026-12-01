@@ -89,8 +89,9 @@ pub struct StudioClient {
 impl StudioClient {
     /// Constructs a client without reading or caching the application-owned token.
     ///
-    /// `client` must have redirects disabled so credentials cannot follow a redirect away
-    /// from the configured Platform API endpoint.
+    /// The HTTP client is built from `client_builder` with redirects disabled, whatever the
+    /// builder says, so the token can never follow a redirect away from the configured
+    /// Platform API endpoint.
     ///
     /// `attempt_timeout` is the default network deadline for each external-authentication
     /// attempt, without timing source reads. Set it from the caller's configured network
@@ -101,11 +102,14 @@ impl StudioClient {
         graphql_endpoint: &str,
         version: &str,
         is_sudo: bool,
-        client: ReqwestClient,
+        client_builder: reqwest::ClientBuilder,
         retry_period: Duration,
         #[builder(default = DEFAULT_ATTEMPT_TIMEOUT)] attempt_timeout: Duration,
-    ) -> StudioClient {
-        StudioClient {
+    ) -> Result<StudioClient, InitStudioServiceError> {
+        let client = client_builder
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        Ok(StudioClient {
             external_attempt_timeout: attempt_timeout,
             ..Self::with_credential(
                 StudioCredential::External(source),
@@ -115,7 +119,7 @@ impl StudioClient {
                 client,
                 retry_period,
             )
-        }
+        })
     }
 }
 
