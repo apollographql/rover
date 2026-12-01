@@ -7,8 +7,9 @@ use std::{
     task::{Context, Poll},
 };
 
+use bytes::Bytes;
 use rover_auth::external_token::ExternalAccessToken;
-use rover_http::{BodyExt, HttpRequest, HttpResponse, HttpServiceError};
+use rover_http::{BodyExt, Full, HttpRequest, HttpResponse, HttpServiceError};
 use serde::Deserialize;
 use tower::Service;
 
@@ -99,6 +100,38 @@ impl<S> RedactReflectedToken<S> {
             _ => {}
         }
     }
+
+    /// `bytes` with `token` redacted from its GraphQL errors, or `None` when they don't
+    /// reflect it.
+    ///
+    /// A body that doesn't match the GraphQL error shape passes through unredacted. That
+    /// stays safe only because a later decode failure reports neither the body nor serde's
+    /// message; keep those diagnostics body-free if this changes.
+    fn redacted_body(
+        bytes: &[u8],
+        token: &ExternalAccessToken,
+    ) -> Result<Option<Bytes>, serde_json::Error> {
+        serde_json::from_slice::<Errors>(bytes)
+            .ok()
+            .and_then(|body| body.errors)
+            .map(|errors| serde_json::to_string(&errors))
+            .transpose()
+            .map(|encoded| encoded.filter(|encoded| encoded.contains(token.secret())))
+            .and_then(|reflected| {
+                reflected
+                    .map(|_| {
+                        // Parse data only in the exceptional case of a reflected credential.
+                        // serde_json's normal depth limit also bounds the redaction traversal.
+                        serde_json::from_slice::<serde_json::Value>(bytes).and_then(|mut body| {
+                            if let Some(errors) = body.get_mut("errors") {
+                                Self::redact(errors, token);
+                            }
+                            serde_json::to_vec(&body).map(Bytes::from)
+                        })
+                    })
+                    .transpose()
+            })
+    }
 }
 
 impl<S> Service<HttpRequest> for RedactReflectedToken<S>
@@ -118,33 +151,16 @@ where
         let future = self.inner.call(request);
         Box::pin(async move {
             let mut response = future.await?;
-            let Some(token) = response.extensions_mut().remove::<ExternalAccessToken>() else {
-                return Ok(response);
-            };
-            let Ok(collected) = response.body().clone().collect().await;
-            let bytes = collected.to_bytes();
-            // A body that doesn't match the GraphQL error shape passes through unredacted.
-            // That stays safe only because a later decode failure reports neither the body
-            // nor serde's message; keep those diagnostics body-free if this changes.
-            let Some(errors) = serde_json::from_slice::<Errors>(&bytes)
-                .ok()
-                .and_then(|body| body.errors)
-            else {
-                return Ok(response);
-            };
-            let encoded = serde_json::to_string(&errors)
-                .map_err(|error| HttpServiceError::Unexpected(Box::new(error)))?;
-            if encoded.contains(token.secret()) {
-                // Parse data only in the exceptional case of a reflected credential.
-                // serde_json's normal depth limit also bounds the redaction traversal.
-                let mut body: serde_json::Value = serde_json::from_slice(&bytes)
-                    .map_err(|error| HttpServiceError::Unexpected(Box::new(error)))?;
-                if let Some(errors) = body.get_mut("errors") {
-                    Self::redact(errors, &token);
-                }
-                let bytes = serde_json::to_vec(&body)
-                    .map_err(|error| HttpServiceError::Unexpected(Box::new(error)))?;
-                *response.body_mut() = http_body_util::Full::new(bytes::Bytes::from(bytes));
+            let Ok(body) = response.body().clone().collect().await;
+            let redacted = response
+                .extensions_mut()
+                .remove::<ExternalAccessToken>()
+                .map(|token| Self::redacted_body(&body.to_bytes(), &token))
+                .transpose()
+                .map_err(|error| HttpServiceError::Unexpected(Box::new(error)))?
+                .flatten();
+            if let Some(bytes) = redacted {
+                *response.body_mut() = Full::new(bytes);
                 response.headers_mut().remove(http::header::CONTENT_LENGTH);
             }
             Ok(response)
