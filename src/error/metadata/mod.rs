@@ -630,7 +630,9 @@ mod tests {
             msg: "error decoding response body".to_string(),
         });
 
-        assert_that!(error.code()).is_equal_to(Some(RoverErrorCode::E004));
+        assert_that!(error.code())
+            .is_some()
+            .is_equal_to(RoverErrorCode::E004);
         assert_that!(format!("{:?}", error.metadata.suggestions))
             .is_equal_to("[SubmitIssue]".to_string());
     }
