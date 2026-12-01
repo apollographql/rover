@@ -608,16 +608,7 @@ impl From<&mut anyhow::Error> for RoverErrorMetadata {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
-    use houston::{Credential, CredentialOrigin};
-    use rover_auth::external_token::{ExternalTokenOrigin, ExternalTokenSource};
-    use rover_client::{
-        RoverClientError,
-        blocking::StudioClient,
-        operations::config::who_am_i::{ConfigWhoAmIQuery, config_who_am_i_query},
-    };
-    use rstest::rstest;
+    use rover_client::RoverClientError;
     use speculoos::prelude::*;
 
     use crate::{RoverError, RoverErrorCode};
