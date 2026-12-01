@@ -16,23 +16,12 @@ pub const WHO_AM_I_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
 #[graphql(
     query_path = "src/operations/config/who_am_i/who_am_i_query.graphql",
     schema_path = ".schema/schema.graphql",
+    variables_derives = "PartialEq, Debug",
     response_derives = "Eq, PartialEq, Debug, Serialize, Deserialize",
     deprecated = "warn"
 )]
 /// Platform API identity lookup.
 pub struct ConfigWhoAmIQuery;
-
-impl fmt::Debug for config_who_am_i_query::Variables {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> Result<(), fmt::Error> {
-        f.debug_struct("Variables").finish()
-    }
-}
-
-impl PartialEq for config_who_am_i_query::Variables {
-    fn eq(&self, _other: &Self) -> bool {
-        true
-    }
-}
 
 pub(crate) type QueryVariables = config_who_am_i_query::Variables;
 
