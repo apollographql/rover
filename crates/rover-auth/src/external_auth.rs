@@ -188,6 +188,9 @@ where
         let policy = self.policy.clone();
 
         Box::pin(async move {
+            // Read the source exactly once per attempt, and either send that token or fail.
+            // A caller that observes reads, such as an identity capture, relies on the last
+            // read of a successful operation being the token that authenticated it.
             let token = source.oneshot(()).await.map_err(ExternalAuthError::from)?;
             if attempt
                 .rejected_token
