@@ -76,6 +76,7 @@ httpmock = { workspace = true }
 pretty_assertions = { workspace = true }
 tempfile = { workspace = true }
 rstest = { workspace = true }
+rover-http = { workspace = true, features = ["test"] }
 rover-tower = { workspace = true, features = ["test"] }
 speculoos = { workspace = true }
 strip-ansi-escapes = { workspace = true }
