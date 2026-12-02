@@ -1,0 +1,29 @@
+query SubgraphPublishLaunchResultQuery($graph_id: ID!, $variant: String!, $launch_id: ID!) {
+  graph(id: $graph_id) {
+    variant(name: $variant) {
+      launch(id: $launch_id) {
+        isPublished
+        subgraphChanges {
+          name
+          type
+        }
+        build {
+          result {
+            __typename
+            ... on BuildFailure {
+              errorMessages {
+                code
+                message
+              }
+            }
+            ... on BuildSuccess {
+              coreSchema {
+                apiHash
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
