@@ -761,7 +761,7 @@ mod tests {
             msg: "error decoding response body".to_string(),
         };
 
-        assert_that!(error.is_transient()).is_equal_to(true);
+        assert_that!(error.is_transient()).is_true();
     }
 
     /// How a rejection reaches this conversion: wrapped in `HttpServiceError` to cross the boxed

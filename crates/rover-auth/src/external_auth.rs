@@ -725,7 +725,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_that!(response.headers()["x-reflected-credential"].is_sensitive()).is_equal_to(true);
+        assert_that!(response.headers()["x-reflected-credential"].is_sensitive()).is_true();
         assert_that!(format!("{:?}", response.headers()))
             .is_equal_to("{\"x-reflected-credential\": Sensitive}".to_string());
     }

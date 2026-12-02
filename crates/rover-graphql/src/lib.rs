@@ -741,7 +741,7 @@ mod tests {
         let error = &assert_that!(result).is_err().subject;
 
         assert_that!(format!("{error:?}")).is_equal_to(error.to_string());
-        assert_that!(format!("{error:?}").contains("private-token")).is_equal_to(false);
+        assert_that!(format!("{error:?}").contains("private-token")).is_false();
     }
 
     #[test]

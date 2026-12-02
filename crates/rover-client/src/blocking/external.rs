@@ -396,7 +396,7 @@ mod tests {
             .unwrap();
 
         // Authentication marks the untrusted headers sensitive; redaction leaves them alone.
-        assert_that!(response.headers()["x-reflected-credential"].is_sensitive()).is_equal_to(true);
+        assert_that!(response.headers()["x-reflected-credential"].is_sensitive()).is_true();
         assert_that!(response.headers().get(http::header::CONTENT_LENGTH)).is_none();
         let body = response.into_body().collect().await.unwrap().to_bytes();
         assert_that!(serde_json::from_slice::<Value>(&body).unwrap()).is_equal_to(json!({

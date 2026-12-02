@@ -250,7 +250,7 @@ async fn errors_cannot_reflect_the_external_credential(
         _ => "Service error",
     };
     assert_that!(error.to_string()).is_equal_to(expected_message.to_string());
-    assert_that!(format!("{error:?}").contains(token)).is_equal_to(false);
+    assert_that!(format!("{error:?}").contains(token)).is_false();
     insta::with_settings!({
         description => format!(
             "The server echoed the test token `{token}` in its GraphQL errors (the `info` below \
@@ -326,8 +326,8 @@ async fn malformed_responses_cannot_expose_the_external_token_in_error_debug(
         }
     };
     assert_that!(message).is_equal_to(expected_message.to_string());
-    assert_that!(format!("{error:?}").contains(token)).is_equal_to(false);
-    assert_that!(error.to_string().contains(token)).is_equal_to(false);
+    assert_that!(format!("{error:?}").contains(token)).is_false();
+    assert_that!(error.to_string().contains(token)).is_false();
     response.assert_calls(1);
 }
 
