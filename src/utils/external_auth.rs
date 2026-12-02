@@ -6,6 +6,7 @@ use rover_auth::{
     external_token::{ExternalTokenOrigin, ExternalTokenSource},
 };
 use rover_client::RoverClientError;
+use rover_print::{print::Print, style::StyledText};
 
 use crate::cli::Rover;
 
@@ -143,6 +144,15 @@ impl ExternalAuthentication {
             Some(error) => Err(error),
             None => Ok(()),
         }
+    }
+
+    pub(crate) fn warn(&self, stderr: &impl Print) -> Result<(), ExternalTokenOriginError> {
+        if let Some(conflict) = self.conflict()? {
+            stderr.print(&StyledText::plain(format!(
+                "Warning: {conflict} Authentication will fail when an authenticated operation starts."
+            )));
+        }
+        Ok(())
     }
 
     fn conflict(&self) -> Result<Option<ExternalAuthenticationError>, ExternalTokenOriginError> {

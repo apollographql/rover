@@ -461,6 +461,11 @@ impl Rover {
 
     pub async fn execute_command(&self) -> RoverResult<RoverOutput> {
         self.anchor_external_token_source();
+        if self.command.can_authenticate()
+            && let Some(selection) = self.external_authentication()?
+        {
+            selection.warn(&rover_print::print::stderr::default())?;
+        }
         // A project file that names a credential or spells one setting both
         // ways fails every command run in the project before it sends any
         // request - the update check's included (FR70, FR73). One that's
@@ -1888,6 +1893,38 @@ impl Rover {
 impl command::auth::OauthConfigSource for Rover {
     fn oauth_config(&self, used: &[SettingName]) -> RoverResult<command::auth::OauthConfig> {
         self.get_oauth_config(used)
+    }
+}
+
+impl Command {
+    const fn can_authenticate(&self) -> bool {
+        match self {
+            Self::Auth(command) => command.can_authenticate(),
+            Self::Config(command) => command.can_authenticate(),
+            Self::Graph(command) => command.can_authenticate(),
+            Self::Subgraph(command) => command.can_authenticate(),
+            Self::Supergraph(command) => command.can_authenticate(),
+            Self::Client(command) => command.can_authenticate(),
+            Self::PersistedQueries(command) => command.requires_client_config(),
+            Self::Init(_)
+            | Self::ApiKeys(_)
+            | Self::Contract(_)
+            | Self::Dev(_)
+            | Self::Readme(_)
+            | Self::License(_)
+            | Self::GraphArtifact(_) => true,
+            #[cfg(feature = "composition-js")]
+            Self::Connector(_) | Self::Lsp(_) => true,
+            Self::Completion(_)
+            | Self::Schema(_)
+            | Self::Template(_)
+            | Self::Docs(_)
+            | Self::Update(_)
+            | Self::Install(_)
+            | Self::Plugin(_)
+            | Self::Info(_)
+            | Self::Explain(_) => false,
+        }
     }
 }
 
