@@ -54,6 +54,14 @@ pub struct PluginInstall {
     #[arg(long = "no-download")]
     pub(crate) no_download: bool,
 
+    /// Install the named plugins without recording them: neither `rover.yaml`
+    /// nor `plugin-versions.lock` changes.
+    ///
+    /// A plugin installed this way is still used, listed, and uninstalled like
+    /// any other. Name at least one plugin with it.
+    #[arg(long = "no-save", requires = "plugins")]
+    pub(crate) no_save: bool,
+
     /// Install into the global install root, shared by every project, even
     /// inside a project that has its own.
     ///
@@ -104,7 +112,13 @@ impl PluginInstall {
             .as_deref()
             .filter(|_| self.manifest_path.is_some())
             .and_then(NewProjectRoot::for_manifest);
-        let level = recording_level(&rover_installer)?;
+        if self.no_save
+            && let Some(manifest) = project_manifest.as_deref().filter(|_| new_root.is_some())
+        {
+            return Err(unsaved_new_project(manifest));
+        }
+        // An install that records nothing has no use for what is recorded.
+        let level = recording_level(&rover_installer)?.filter(|_| !self.no_save);
         // Read before installing, so that a lockfile this can't update
         // stops the install rather than leaving a plugin it doesn't record,
         // and a manifest asking for a redirected install root stops it
@@ -333,6 +347,19 @@ fn reject_repeated_plugins(plugins: &[Plugin]) -> RoverResult<()> {
     Ok(())
 }
 
+/// Why `--no-save` can't install into the project whose manifest, `manifest`,
+/// doesn't exist yet: the project would be created with nothing in it.
+fn unsaved_new_project(manifest: &Utf8Path) -> RoverError {
+    let mut err = RoverError::new(anyhow!(
+        "`{manifest}` doesn't exist, and `--no-save` won't create it."
+    ))
+    .with_skip_printing_cause();
+    err.set_suggestion(RoverErrorSuggestion::Adhoc(
+        "Drop `--no-save` to create the project, or name a `rover.yaml` that exists.".to_string(),
+    ));
+    err
+}
+
 /// The level whose lockfile an install through `installer` records, or `None`
 /// when plugins are going somewhere that is no level's.
 ///
@@ -410,6 +437,28 @@ mod tests {
         assert_that!(refused).is_equal_to(Err(format!(
             "error: `{plugin}` is named more than once.\n        Name each plugin once.\n"
         )));
+    }
+
+    #[test]
+    fn no_save_into_a_project_that_does_not_exist_says_how_to_go_on() {
+        let refused = unsaved_new_project(Utf8Path::new("/work/app/.rover/rover.yaml"));
+
+        // Without styling, which depends on the terminal the tests run in.
+        assert_that!(console::strip_ansi_codes(&refused.to_string()).into_owned()).is_equal_to(
+            "error: `/work/app/.rover/rover.yaml` doesn't exist, and `--no-save` won't create \
+             it.\n        Drop `--no-save` to create the project, or name a `rover.yaml` that \
+             exists.\n"
+                .to_string(),
+        );
+    }
+
+    #[rstest]
+    #[case::with_a_plugin(&["router@2", "--no-save"], true)]
+    #[case::without(&["router@2"], false)]
+    fn no_save_is_accepted_with_a_plugin_named(#[case] args: &[&str], #[case] no_save: bool) {
+        let install = PluginInstall::try_parse_from(["install"].iter().chain(args)).unwrap();
+
+        assert_that!(install.no_save).is_equal_to(no_save);
     }
 
     #[test]
