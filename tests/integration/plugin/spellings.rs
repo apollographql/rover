@@ -89,20 +89,27 @@ fn install(level: &GlobalLevel, args: &[&str]) -> (Value, String) {
     (json, stderr)
 }
 
+/// What a named install says after installing `supergraph@=2.9.3` globally:
+/// that it declared it. The deprecated alias declares nothing.
+const DECLARED: &str = "\nDeclared `supergraph` as `=2.9.3` in the global `rover.yaml`.";
+
 #[rstest]
-#[case::plugin_noun(&["plugin", "install", "supergraph@=2.9.3"], "")]
+#[case::plugin_noun(&["plugin", "install", "supergraph@=2.9.3"], "", DECLARED)]
 #[case::legacy_version_spelling(
     &["plugin", "install", "supergraph@v2.9.3"],
-    "warning: `v2.9.3` is a deprecated version format. Use `=2.9.3` instead.\n"
+    "warning: `v2.9.3` is a deprecated version format. Use `=2.9.3` instead.\n",
+    DECLARED
 )]
 #[case::deprecated_alias(
     &["install", "--plugin", "supergraph@=2.9.3"],
-    "warning: `rover install --plugin` is deprecated. Use `rover plugin install supergraph@=2.9.3` instead.\n"
+    "warning: `rover install --plugin` is deprecated. Use `rover plugin install supergraph@=2.9.3` instead.\n",
+    ""
 )]
 fn both_spellings_install_the_same_plugin(
     global_level: GlobalLevel,
     #[case] args: &[&str],
     #[case] warning: &str,
+    #[case] declared: &str,
 ) {
     let (json, stderr) = install(&global_level, args);
 
@@ -110,7 +117,7 @@ fn both_spellings_install_the_same_plugin(
     assert_json_snapshot!("installs_supergraph", json);
     assert_that!(stderr).is_equal_to(format!(
         "{warning}downloading the 'supergraph' plugin from [registry]/tar/supergraph/[target]/v2.9.3\n\
-         the 'supergraph' plugin was successfully installed to [home]/.rover/bin/supergraph-v2.9.3"
+         the 'supergraph' plugin was successfully installed to [home]/.rover/bin/supergraph-v2.9.3{declared}"
     ));
 }
 
@@ -276,11 +283,17 @@ fn a_plugin_failure_names_the_plugin_and_the_requested_version(
 }
 
 /// A plugin that is already installed isn't downloaded, so the installer has nothing to report;
-/// `rover plugin install` still says what it found, rather than succeeding in silence.
+/// `rover plugin install` still says what it found, rather than succeeding in silence. Naming an
+/// exact version declares it all the same; a floating one resolved against nothing but what's on
+/// disk is neither locked nor declared.
 #[rstest]
-#[case::exact(&["plugin", "install", "supergraph@=2.9.3", "--no-download"])]
-#[case::floating(&["plugin", "install", "supergraph@2", "--no-download"])]
-fn installing_what_is_already_installed_says_so(global_level: GlobalLevel, #[case] args: &[&str]) {
+#[case::exact(&["plugin", "install", "supergraph@=2.9.3", "--no-download"], DECLARED)]
+#[case::floating(&["plugin", "install", "supergraph@2", "--no-download"], "")]
+fn installing_what_is_already_installed_says_so(
+    global_level: GlobalLevel,
+    #[case] args: &[&str],
+    #[case] declared: &str,
+) {
     let bin_dir = global_level.bin_dir();
     std::fs::create_dir_all(&bin_dir).unwrap();
     let binary = bin_dir.join(format!("supergraph-v2.9.3{}", std::env::consts::EXE_SUFFIX));
@@ -300,6 +313,7 @@ fn installing_what_is_already_installed_says_so(global_level: GlobalLevel, #[cas
     assert_that!(output.status.success())
         .named(&stderr)
         .is_true();
-    assert_that!(stderr.trim().to_string())
-        .is_equal_to("`supergraph` v2.9.3 is already installed globally.".to_string());
+    assert_that!(stderr.trim().to_string()).is_equal_to(format!(
+        "`supergraph` v2.9.3 is already installed globally.{declared}"
+    ));
 }

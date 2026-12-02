@@ -120,6 +120,7 @@ impl Install {
             global: false,
             manifest_path: None,
             elv2_license_accepter: self.elv2_license_accepter,
+            without_declaring: true,
         })
     }
 
@@ -343,15 +344,18 @@ mod tests {
     #[case::plain(&["supergraph@=2.9.3"])]
     #[case::forced(&["router@2", "--force"])]
     #[case::license_accepted(&["router@2", "--elv2-license", "accept"])]
-    fn the_alias_runs_what_the_plugin_noun_would(#[case] args: &[&str]) {
+    fn the_alias_runs_what_the_plugin_noun_would_without_declaring(#[case] args: &[&str]) {
         let (request, flags) = args.split_first().unwrap();
         let alias =
             Install::try_parse_from(["install", "--plugin", request].iter().chain(flags)).unwrap();
         let noun =
             Plugins::try_parse_from(["plugin", "install", request].iter().chain(flags)).unwrap();
 
-        assert_that!(format!("{:?}", alias.as_plugin_install()))
-            .is_equal_to(format!("{:?}", noun.install()));
+        // The one difference: the alias records to the lockfile alone.
+        assert_that!(format!("{:?}", alias.as_plugin_install())).is_equal_to(
+            format!("{:?}", noun.install())
+                .replace("without_declaring: false", "without_declaring: true"),
+        );
     }
 
     #[rstest]

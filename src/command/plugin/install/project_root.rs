@@ -47,7 +47,8 @@ impl NewProjectRoot {
         })
     }
 
-    /// Write the manifest, and a `.gitignore` beside it unless one is there.
+    /// Write the manifest, unless the install has already declared a plugin
+    /// in it, and a `.gitignore` beside it unless one is there.
     pub(super) fn create(self) -> RoverResult<()> {
         let fail = |err: io::Error, path: &Utf8Path| {
             anyhow!(err).context(format!("Couldn't create `{path}`."))
@@ -55,19 +56,9 @@ impl NewProjectRoot {
         if let Some(dir) = self.manifest.parent() {
             fs::create_dir_all(dir).map_err(|err| fail(err, dir))?;
         }
-        fs::write(&self.manifest, "").map_err(|err| fail(err, &self.manifest))?;
+        create_unless_present(&self.manifest, "").map_err(|err| fail(err, &self.manifest))?;
         let gitignore = self.manifest.with_file_name(".gitignore");
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&gitignore)
-        {
-            Ok(mut file) => file
-                .write_all(GITIGNORE.as_bytes())
-                .map_err(|err| fail(err, &gitignore))?,
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(fail(err, &gitignore).into()),
-        }
+        create_unless_present(&gitignore, GITIGNORE).map_err(|err| fail(err, &gitignore))?;
         Ok(())
     }
 
@@ -77,6 +68,20 @@ impl NewProjectRoot {
         if let Some(dir) = self.outermost_new_dir {
             let _ = fs::remove_dir_all(dir);
         }
+    }
+}
+
+/// Write `contents` to a new file at `path`, leaving one that is already
+/// there as it is.
+fn create_unless_present(path: &Utf8Path, contents: &str) -> io::Result<()> {
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(mut file) => file.write_all(contents.as_bytes()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(err),
     }
 }
 
