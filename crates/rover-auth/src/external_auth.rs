@@ -535,7 +535,7 @@ mod tests {
         if reaches_network_readiness {
             assert_that!(result.map_err(|error| matches!(error, HttpServiceError::TimedOut)))
                 .is_err()
-                .is_equal_to(true);
+                .is_true();
         } else {
             let expected = match replacement {
                 Some(_) => ExternalAuthError::Rejected,
@@ -639,7 +639,7 @@ mod tests {
             .is_equal_to(StatusCode::NO_CONTENT);
         assert_that!(*attempts.lock().unwrap()).is_equal_to(expected);
         assert_that!(policy.attempts.load(Ordering::Relaxed)).is_equal_to(9);
-        assert_that!(policy.resend_used.load(Ordering::Relaxed)).is_equal_to(true);
+        assert_that!(policy.resend_used.load(Ordering::Relaxed)).is_true();
     }
 
     #[rstest]
@@ -680,7 +680,7 @@ mod tests {
             }
         }
         assert_that!(policy.attempts.load(Ordering::Relaxed)).is_equal_to(0);
-        assert_that!(policy.resend_used.load(Ordering::Relaxed)).is_equal_to(false);
+        assert_that!(policy.resend_used.load(Ordering::Relaxed)).is_false();
     }
 
     struct Plan {
@@ -1030,7 +1030,7 @@ mod tests {
     fn external_auth_errors_round_trip_through_http_errors(#[case] diagnostic: ExternalAuthError) {
         let error = HttpServiceError::from(diagnostic.clone());
 
-        assert_that!(matches!(&error, HttpServiceError::Unexpected(_))).is_equal_to(true);
+        assert_that!(matches!(&error, HttpServiceError::Unexpected(_))).is_true();
         assert_that!(<&ExternalAuthError>::try_from(&error))
             .is_ok()
             .is_equal_to(&diagnostic);
@@ -1050,6 +1050,6 @@ mod tests {
                 .map_err(|original| std::ptr::eq(original, &error))
         )
         .is_err()
-        .is_equal_to(true);
+        .is_true();
     }
 }
