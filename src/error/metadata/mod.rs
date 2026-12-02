@@ -9,7 +9,7 @@ pub use suggestion::RoverErrorSuggestion;
 use crate::{
     options::{JsonVersion, ProjectSettingsError, SettingValueError},
     plugin,
-    utils::env::RoverEnvKey,
+    utils::{env::RoverEnvKey, external_auth::ExternalAuthenticationError},
 };
 
 mod code;
@@ -39,8 +39,14 @@ pub struct RoverErrorMetadata {
 /// and creating `Suggestion`s and `Code`s where applicable
 impl From<&mut anyhow::Error> for RoverErrorMetadata {
     fn from(error: &mut anyhow::Error) -> Self {
-        let external_code =
-            crate::utils::external_auth::external_auth_failure(error).map(RoverErrorCode::from);
+        let external_code = crate::utils::external_auth::external_auth_failure(error)
+            .map(RoverErrorCode::from)
+            .or_else(|| {
+                error
+                    .downcast_ref::<ExternalAuthenticationError>()
+                    .filter(|error| matches!(error, ExternalAuthenticationError::Conflict { .. }))
+                    .map(|_| RoverErrorCode::E079)
+            });
         if let Some(code) = external_code {
             return RoverErrorMetadata {
                 code: Some(code),

@@ -21,6 +21,7 @@ use serde::Serialize;
 use tower::{ServiceBuilder, ServiceExt};
 use url::Url;
 
+use super::external_auth::ExternalAuthentication;
 use crate::{PKG_NAME, PKG_VERSION, options::ProfileOpt};
 
 /// the Apollo graph registry's production API endpoint
@@ -111,6 +112,11 @@ impl ClientBuilder {
     }
 
     pub(crate) fn build(self) -> Result<Client> {
+        Ok(self.into_reqwest_builder().build()?)
+    }
+
+    /// The configured reqwest builder, for a caller that must finish configuring the client.
+    fn into_reqwest_builder(self) -> reqwest::ClientBuilder {
         let mut builder = Client::builder()
             .gzip(true)
             .brotli(true)
@@ -129,11 +135,7 @@ impl ClientBuilder {
             builder = builder.redirect(reqwest::redirect::Policy::none());
         }
 
-        let client = builder
-            .user_agent(format!("{PKG_NAME}/{PKG_VERSION}"))
-            .build()?;
-
-        Ok(client)
+        builder.user_agent(format!("{PKG_NAME}/{PKG_VERSION}"))
     }
 }
 
@@ -236,6 +238,8 @@ pub struct StudioClientConfig {
     automatic_download_notice: Option<Arc<DeferredNotice>>,
     #[getter(skip)]
     warn_on_automatic_download: bool,
+    #[getter(skip)]
+    external_authentication: Option<ExternalAuthentication>,
 }
 
 impl StudioClientConfig {
@@ -266,7 +270,20 @@ impl StudioClientConfig {
             allow_automatic_download: false,
             automatic_download_notice: None,
             warn_on_automatic_download: false,
+            external_authentication: None,
         }
+    }
+
+    pub(crate) fn with_external_authentication(
+        mut self,
+        selection: Option<ExternalAuthentication>,
+    ) -> Self {
+        self.external_authentication = selection;
+        self
+    }
+
+    pub(crate) const fn has_external_authentication(&self) -> bool {
+        self.external_authentication.is_some()
     }
 
     pub const fn with_download_timeout(mut self, download_timeout: Duration) -> Self {
@@ -412,6 +429,21 @@ impl StudioClientConfig {
     }
 
     pub fn get_authenticated_client(&self, profile_opt: &ProfileOpt) -> Result<StudioClient> {
+        if let Some(selection) = &self.external_authentication {
+            selection.validate()?;
+            // Preserve the legacy --client-timeout deadline rather than shortening an
+            // existing check or publish just because its credential comes from a file.
+            // Operation-specific constructors can supply a shorter per-attempt timeout.
+            return Ok(StudioClient::external()
+                .source(selection.source.clone())
+                .graphql_endpoint(&self.uri)
+                .version(&self.version)
+                .is_sudo(self.is_sudo)
+                .client_builder(self.client_builder.into_reqwest_builder())
+                .retry_period(self.client_timeout.get_duration())
+                .attempt_timeout(self.client_timeout.get_duration())
+                .build()?);
+        }
         let credential =
             config::Profile::new(&profile_opt.profile_name, &self.config).get_credential()?;
         Ok(StudioClient::new(
@@ -425,6 +457,11 @@ impl StudioClientConfig {
     }
 
     pub fn authenticated_service(&self, profile_opt: &ProfileOpt) -> Result<HttpService> {
+        if self.has_external_authentication() {
+            return Ok(self
+                .get_authenticated_client(profile_opt)?
+                .authenticated_http_service(self.client_timeout.get_duration())?);
+        }
         let client = self.get_reqwest_client()?;
         let credential =
             config::Profile::new(&profile_opt.profile_name, &self.config).get_credential()?;

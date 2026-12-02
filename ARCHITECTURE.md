@@ -33,7 +33,7 @@ In general, it's best to keep related commands together, and to avoid cognitive 
       - `src/command/{command_name}/mod.rs`: Contains the definition of a command.
     - `src/utils`: shared utility functions
     - `src/error`: application-level error handling including suggestions and error codes
-    - `src/cli.rs`: Module containing definition for all top-level commands
+    - `src/cli/mod.rs`: Module containing definition for all top-level commands
     - `src/lib.rs`: all the logic used by the CLI
 
 - `tests`: Integration tests
@@ -258,7 +258,7 @@ ARGS:
 
 `<GRAPH_REF>` and `--profile <profile-name>` should look familiar to you, but `-h, --help`, and `-l --log <log-level>` might seem a bit magical.
 
-The `--help` flag is automatically created by `clap`, and the `--log` flag is defined as a global flag in `src/cli.rs` on the top level `Rover` struct.
+The `--help` flag is automatically created by `clap`, and the `--log` flag is defined as a global flag in `src/cli/mod.rs` on the top level `Rover` struct.
 
 ##### Important note on telemetry
 
