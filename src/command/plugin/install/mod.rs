@@ -11,8 +11,8 @@ use clap::Parser;
 use rover_print::{print::Print, style::StyledText};
 
 pub(crate) use self::batch::BatchInstallFailure;
+pub(super) use self::batch::{Tally, dropped_json};
 use self::{
-    batch::Tally,
     declare::Declaring,
     in_scope::{InScope, nothing_to_install},
     output::PluginInstallOutput,
@@ -407,7 +407,7 @@ fn unsaved_new_project(manifest: &Utf8Path) -> RoverError {
 /// `APOLLO_NODE_MODULES_BIN_DIR` sends plugins into an npm package's
 /// `node_modules/.bin`. An install there needs no home directory, so none is
 /// looked for, and no lockfile is read.
-fn recording_level(installer: &Installer) -> RoverResult<Option<Utf8PathBuf>> {
+pub(super) fn recording_level(installer: &Installer) -> RoverResult<Option<Utf8PathBuf>> {
     let bin_dir = installer.bin_dir_location()?;
     if bin_dir.file_name() != Some("bin") {
         return Ok(None);
@@ -424,7 +424,7 @@ fn recording_level(installer: &Installer) -> RoverResult<Option<Utf8PathBuf>> {
 /// lockfile must not claim to record. Nor does a fallback to a release already
 /// installed when the registry couldn't be reached: nothing was resolved, and
 /// locking it would pass off a stale release as what the request resolves to.
-fn belongs_in_lockfile(installed: &PluginProvenance, level: &Utf8Path) -> bool {
+pub(super) fn belongs_in_lockfile(installed: &PluginProvenance, level: &Utf8Path) -> bool {
     installed.source != PluginSource::Fallback
         && installed.path.parent() == Some(&level.join("bin"))
 }

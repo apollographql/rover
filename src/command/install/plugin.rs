@@ -297,6 +297,9 @@ pub struct PluginInstaller {
     /// alongside the installer's own, and before it when it is the
     /// project's (FR26). Nothing is ever installed there.
     other_level: Option<(PluginLevel, Utf8PathBuf)>,
+    /// Whether a floating request that can't be resolved falls back to the
+    /// newest matching release already installed.
+    fallback: bool,
 }
 
 fn could_not_install_plugin(plugin_name: &str, version: &str) -> RoverError {
@@ -316,6 +319,17 @@ impl PluginInstaller {
             origin: None,
             downloads_disabled_by: None,
             other_level: None,
+            fallback: true,
+        }
+    }
+
+    /// Fails a floating request the registry can't resolve, rather than use
+    /// the newest matching release already installed: for a caller whose
+    /// whole purpose is to resolve against the registry.
+    pub fn without_fallback(self) -> Self {
+        Self {
+            fallback: false,
+            ..self
         }
     }
 
@@ -499,6 +513,7 @@ impl PluginInstaller {
                 &plugin.get_name(),
                 &major_version.to_string(),
             )),
+            Err(install_err) if !self.fallback => Err(install_err),
             Err(install_err) => match self.find_existing_latest_major(plugin, major_version) {
                 Ok(Some(exe)) => {
                     tracing::debug!(

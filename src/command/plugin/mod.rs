@@ -1,5 +1,6 @@
 mod install;
 mod list;
+mod resolve;
 mod uninstall;
 
 use anyhow::anyhow;
@@ -7,7 +8,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use clap::Parser;
 
 pub(crate) use self::install::{BatchInstallFailure, PluginInstall};
-use self::{list::PluginList, uninstall::PluginUninstall};
+use self::{list::PluginList, resolve::PluginResolve, uninstall::PluginUninstall};
 use crate::{
     RoverError, RoverErrorSuggestion, RoverOutput, RoverResult,
     plugin::{
@@ -64,6 +65,10 @@ pub enum Command {
 
     /// Remove installed plugins from this project, or globally
     Uninstall(PluginUninstall),
+
+    /// Re-resolve every plugin `rover.yaml` declares and rebuild the lockfile
+    /// from the result
+    Resolve(PluginResolve),
 }
 
 impl Plugins {
@@ -76,6 +81,7 @@ impl Plugins {
             Command::Install(command) => command.run(override_install_path, client_config).await,
             Command::List(command) => command.run(override_install_path),
             Command::Uninstall(command) => command.run(override_install_path),
+            Command::Resolve(command) => command.run(override_install_path, client_config).await,
         }
     }
 }
@@ -90,6 +96,7 @@ impl Plugins {
             Command::Install(command) => command.named_manifest(),
             Command::List(command) => command.named_manifest(),
             Command::Uninstall(command) => command.named_manifest(),
+            Command::Resolve(command) => command.named_manifest(),
         }
     }
 }
@@ -157,7 +164,7 @@ impl Plugins {
     pub(crate) fn install(&self) -> Option<&PluginInstall> {
         match &self.command {
             Command::Install(command) => Some(command),
-            Command::List(_) | Command::Uninstall(_) => None,
+            Command::List(_) | Command::Uninstall(_) | Command::Resolve(_) => None,
         }
     }
 }

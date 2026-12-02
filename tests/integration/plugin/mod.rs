@@ -24,6 +24,8 @@ mod precedence;
 #[cfg(not(target_env = "musl"))]
 mod reproducible;
 #[cfg(not(target_env = "musl"))]
+mod resolve;
+#[cfg(not(target_env = "musl"))]
 mod spellings;
 #[cfg(not(target_env = "musl"))]
 mod uninstall;
