@@ -237,14 +237,11 @@ impl StudioClient {
     /// (`GraphQLServiceError::InvalidCredentials`, parsed by `rover-graphql`, which knows nothing
     /// about credentials) can only ever produce the weaker [`RoverClientError::InvalidKey`] —
     /// refining it against the credential's actual shape has to happen back here, in each
-    /// `runner.rs` that has both the error and a `StudioClient` in hand. Not every such operation
+    /// caller that has both the error and a `StudioClient` in hand. Not every such operation
     /// needs this: some (e.g. `graph::validate_operations`, `subgraph::fetch_all`) remap
     /// `InvalidCredentials` to a different error in their own `service.rs` before it would ever
     /// reach `InvalidKey`.
-    pub(crate) fn refine_rejected_credential_error(
-        &self,
-        err: RoverClientError,
-    ) -> RoverClientError {
+    pub fn refine_rejected_credential_error(&self, err: RoverClientError) -> RoverClientError {
         match (&self.credential, err) {
             (StudioCredential::Stored(credential), RoverClientError::InvalidKey)
                 if credential.has_malformed_api_key() =>

@@ -1,0 +1,32 @@
+---
+source: src/cli/external_auth_tests.rs
+expression: "vec![JsonOutput::from(&a), JsonOutput::from(&b)]"
+---
+[
+  {
+    "json_version": "1",
+    "data": {
+      "email": "a@example.com",
+      "name": "Account A",
+      "user_id": "account-a",
+      "origin": "--access-token-file",
+      "grant_type": null,
+      "access_token": "[REDACTED]",
+      "success": true
+    },
+    "error": null
+  },
+  {
+    "json_version": "1",
+    "data": {
+      "email": "b@example.com",
+      "name": "Account B",
+      "user_id": "account-b",
+      "origin": "--access-token-file",
+      "grant_type": null,
+      "access_token": "[REDACTED]",
+      "success": true
+    },
+    "error": null
+  }
+]

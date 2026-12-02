@@ -1,9 +1,21 @@
 use url::Url;
 
-use crate::options::{
-    DEFAULT_AUTHORIZATION_URL, DEFAULT_CLIENT_ID, DEFAULT_DEVICE_AUTHORIZATION_URL,
-    DEFAULT_REVOCATION_URL, DEFAULT_TOKEN_URL, DEFAULT_WHOAMI_URL,
+use crate::{
+    RoverResult,
+    options::{
+        DEFAULT_AUTHORIZATION_URL, DEFAULT_CLIENT_ID, DEFAULT_DEVICE_AUTHORIZATION_URL,
+        DEFAULT_REVOCATION_URL, DEFAULT_TOKEN_URL, DEFAULT_WHOAMI_URL, SettingName,
+    },
 };
+
+/// Resolves the OAuth settings an `auth` subcommand uses, when it first needs them.
+///
+/// Resolution validates every stored OAuth setting, so a subcommand that turns out not to
+/// need OAuth, such as `auth whoami` with an application-supplied token, never asks.
+pub(crate) trait OauthConfigSource {
+    /// The OAuth settings, printing override notices only for the `used` ones.
+    fn oauth_config(&self, used: &[SettingName]) -> RoverResult<OauthConfig>;
+}
 
 /// The OAuth server endpoints (and client ID) `rover auth login`/`rover auth
 /// logout` use, built by `Rover::get_oauth_config` from each setting's

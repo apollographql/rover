@@ -8,6 +8,7 @@ use speculoos::prelude::*;
 use tempfile::{NamedTempFile, TempDir};
 
 const TOKEN: &str = "external-private-access-token";
+const REPLACEMENT: &str = "rotated-private-access-token";
 
 struct ExternalContext {
     directory: TempDir,
@@ -90,11 +91,184 @@ fn external_context() -> ExternalContext {
     context
 }
 
+fn identity_response() -> Value {
+    json!({"data": {"me": {
+        "__typename": "User", "name": "External Account", "email": "external@example.com", "id": "external-account", "asActor": {"type": "USER"}
+    }}})
+}
+
 #[rstest]
-#[case::missing(None, "missing")]
-#[case::invalid(Some("Bearer private-file-contents"), "invalid")]
+#[case::auth_option("auth", false, false)]
+#[case::config_option("config", false, false)]
+#[case::auth_environment("auth", true, false)]
+#[case::config_environment("config", true, false)]
+#[case::auth_option_precedence("auth", false, true)]
+#[case::config_option_precedence("config", false, true)]
+fn external_identity_needs_neither_stored_credentials_nor_userinfo(
+    external_context: ExternalContext,
+    #[case] noun: &str,
+    #[case] environment: bool,
+    #[case] bad_environment: bool,
+) {
+    let server = MockServer::start();
+    let platform = server.mock(|when, then| {
+        when.method(POST)
+            .path("/graphql")
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .header_missing("x-api-key")
+            .body_includes("ConfigWhoAmIQuery");
+        then.status(200).json_body(identity_response());
+    });
+    let oauth = server.mock(|when, then| {
+        when.path("/userinfo");
+        then.status(500);
+    });
+    let mut command = external_context.command();
+    command
+        .args(["--registry-url", &server.url("/graphql")])
+        .args(["--oauth-whoami-url", &server.url("/userinfo")])
+        .env("APOLLO_KEY", "");
+    if environment {
+        command.env("APOLLO_ACCESS_TOKEN_FILE", &external_context.token);
+    } else {
+        command
+            .arg("--access-token-file")
+            .arg(&external_context.token);
+    }
+    if bad_environment {
+        command.env(
+            "APOLLO_ACCESS_TOKEN_FILE",
+            external_context.directory.path().join("missing"),
+        );
+    }
+
+    let output = command.args([noun, "whoami"]).output().unwrap();
+
+    assert_that!(output.status.code())
+        .named(&String::from_utf8_lossy(&output.stderr))
+        .is_some()
+        .is_equal_to(0);
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    insta::assert_json_snapshot!(
+        if environment {
+            format!("identity_{noun}_environment")
+        } else {
+            format!("identity_{noun}_option")
+        },
+        json,
+    );
+    assert_that!(String::from_utf8_lossy(&output.stderr).contains(TOKEN)).is_false();
+    assert_that!(std::fs::read(&external_context.token).unwrap())
+        .is_equal_to(TOKEN.as_bytes().to_vec());
+    platform.assert_calls(1);
+    oauth.assert_calls(0);
+    external_context.assert_credential_store_untouched();
+}
+
+#[rstest]
+#[case::auth("auth")]
+#[case::config("config")]
+fn external_identity_rejects_an_actor_it_cannot_report(
+    external_context: ExternalContext,
+    #[case] noun: &str,
+) {
+    let server = MockServer::start();
+    let platform = server.mock(|when, then| {
+        when.method(POST)
+            .path("/graphql")
+            .header("authorization", format!("Bearer {TOKEN}"));
+        then.status(200).json_body(json!({"data": {"me": {
+            "__typename": "InternalIdentity",
+            "id": "internal-identity",
+            "asActor": {"type": "INTERNAL_IDENTITY"},
+        }}}));
+    });
+
+    let output = external_context
+        .command()
+        .args(["--registry-url", &server.url("/graphql")])
+        .arg("--access-token-file")
+        .arg(&external_context.token)
+        .env("APOLLO_KEY", "")
+        .args([noun, "whoami"])
+        .output()
+        .unwrap();
+
+    assert_that!(output.status.code()).is_some().is_equal_to(1);
+    assert_that!(serde_json::from_slice::<Value>(&output.stdout).unwrap()["error"].clone())
+        .is_equal_to(json!({
+            "code": null,
+            "message": "The application-supplied credential identifies an actor that Rover can't report. Supply a user, graph, or service account token.",
+        }));
+    assert_that!(String::from_utf8_lossy(&output.stdout).contains("internal-identity")).is_false();
+    platform.assert_calls(1);
+}
+
+#[rstest]
+#[case::auth("auth")]
+#[case::config("config")]
+fn external_identity_unmasks_the_token_used_by_the_successful_attempt(
+    external_context: ExternalContext,
+    #[case] noun: &str,
+) {
+    let server = MockServer::start();
+    let path = external_context.token.clone();
+    let first = server.mock(|when, then| {
+        when.path("/graphql")
+            .header("authorization", format!("Bearer {TOKEN}"));
+        then.respond_with(move |_| {
+            ExternalContext::publish_to(&path, REPLACEMENT.as_bytes());
+            http::Response::builder()
+                .status(401)
+                .body("")
+                .unwrap()
+                .into()
+        });
+    });
+    let path = external_context.token.clone();
+    let success = server.mock(|when, then| {
+        when.path("/graphql")
+            .header("authorization", format!("Bearer {REPLACEMENT}"))
+            .header("tracestate", "rover=retries:1");
+        then.respond_with(move |_| {
+            ExternalContext::publish_to(&path, b"not-used-by-this-lookup");
+            http::Response::builder()
+                .status(200)
+                .body(identity_response().to_string())
+                .unwrap()
+                .into()
+        });
+    });
+
+    let output = external_context
+        .authenticated_command(&server)
+        .args([noun, "whoami", "--insecure-unmask-key"])
+        .output()
+        .unwrap();
+
+    assert_that!(output.status.code())
+        .named(&String::from_utf8_lossy(&output.stderr))
+        .is_some()
+        .is_equal_to(0);
+    insta::assert_json_snapshot!(
+        format!("identity_{noun}_unmasked"),
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    );
+    assert_that!(String::from_utf8_lossy(&output.stderr).contains(REPLACEMENT)).is_false();
+    assert_that!(String::from_utf8_lossy(&output.stderr).contains(TOKEN)).is_false();
+    first.assert_calls(1);
+    success.assert_calls(1);
+    external_context.assert_credential_store_untouched();
+}
+
+#[rstest]
+#[case::auth_missing("auth", None, "missing")]
+#[case::config_missing("config", None, "missing")]
+#[case::auth_invalid("auth", Some("Bearer private-file-contents"), "invalid")]
+#[case::config_invalid("config", Some("Bearer private-file-contents"), "invalid")]
 fn external_source_failures_keep_their_codes_and_private_contents(
     external_context: ExternalContext,
+    #[case] noun: &str,
     #[case] contents: Option<&str>,
     #[case] snapshot: &str,
 ) {
@@ -109,7 +283,7 @@ fn external_source_failures_keep_their_codes_and_private_contents(
 
     let output = external_context
         .authenticated_command(&server)
-        .args(["graph", "fetch", "example@current"])
+        .args([noun, "whoami"])
         .output()
         .unwrap();
 
@@ -179,11 +353,14 @@ fn external_conflicts_fail_before_graphql_or_oauth(
 #[case::body_rejection(200, json!({"data": null, "errors": [{
     "message": format!("Unauthorized: Invalid credentials provided: {TOKEN}")
 }]}), "rejected")]
+#[case::no_identity(200, json!({"data": {"me": null}}), "rejected")]
 fn external_auth_rejections_and_permissions_have_distinct_safe_diagnostics(
     external_context: ExternalContext,
     #[case] status: u16,
     #[case] body: Value,
     #[case] snapshot: &str,
+    #[values("auth", "config")] noun: &str,
+    #[values(false, true)] unmask: bool,
 ) {
     let server = MockServer::start();
     let platform = server.mock(|when, then| {
@@ -192,11 +369,12 @@ fn external_auth_rejections_and_permissions_have_distinct_safe_diagnostics(
         then.status(status).json_body(body);
     });
 
-    let output = external_context
-        .authenticated_command(&server)
-        .args(["graph", "fetch", "example@current"])
-        .output()
-        .unwrap();
+    let mut command = external_context.authenticated_command(&server);
+    command.args([noun, "whoami"]);
+    if unmask {
+        command.arg("--insecure-unmask-key");
+    }
+    let output = command.output().unwrap();
 
     assert_that!(output.status.code()).is_some().is_equal_to(1);
     insta::assert_json_snapshot!(
@@ -238,7 +416,12 @@ fn external_auth_is_not_used_for_introspection(
 }
 
 #[rstest]
-fn external_tokens_reflected_in_upstream_errors_are_redacted(external_context: ExternalContext) {
+#[case::auth(&["auth", "whoami"][..])]
+#[case::legacy(&["graph", "fetch", "example@current"][..])]
+fn external_tokens_reflected_in_upstream_errors_are_redacted(
+    external_context: ExternalContext,
+    #[case] args: &[&str],
+) {
     let server = MockServer::start();
     let platform = server.mock(|when, then| {
         when.path("/graphql")
@@ -255,7 +438,7 @@ fn external_tokens_reflected_in_upstream_errors_are_redacted(external_context: E
 
     let output = external_context
         .authenticated_command(&server)
-        .args(["graph", "fetch", "example@current"])
+        .args(args)
         .output()
         .unwrap();
 
@@ -286,10 +469,7 @@ fn an_empty_external_location_is_not_treated_as_absent(
             .env("APOLLO_ACCESS_TOKEN_FILE", &external_context.token);
     }
 
-    let output = command
-        .args(["graph", "fetch", "example@current"])
-        .output()
-        .unwrap();
+    let output = command.args(["auth", "whoami"]).output().unwrap();
 
     assert_that!(output.status.code()).is_some().is_equal_to(1);
     let json: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -329,6 +509,48 @@ fn local_commands_ignore_unavailable_conflicting_external_credentials(
         .is_some()
         .is_equal_to(0);
     assert_that!(String::from_utf8_lossy(&output.stderr).contains("conflicts with")).is_false();
+}
+
+#[rstest]
+#[case::auth("auth")]
+#[case::config("config")]
+fn external_identity_ignores_stored_credentials_and_unused_oauth_settings(
+    external_context: ExternalContext,
+    #[case] noun: &str,
+) {
+    let config =
+        houston::Config::new(Some(&external_context.home.to_str().unwrap()), None).unwrap();
+    let profile = houston::Profile::new("default", &config);
+    profile
+        .set_setting("APOLLO_OAUTH_WHOAMI_URL", "not-a-url")
+        .unwrap();
+    let sensitive = external_context.home.join("profiles/default/.sensitive");
+    std::fs::write(&sensitive, "api_key = \"stored-profile-key\"").unwrap();
+    let before = std::fs::read(&sensitive).unwrap();
+    let server = MockServer::start();
+    let platform = server.mock(|when, then| {
+        when.path("/graphql")
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .header_missing("x-api-key");
+        then.status(200).json_body(identity_response());
+    });
+
+    let output = external_context
+        .authenticated_command(&server)
+        .args([noun, "whoami"])
+        .output()
+        .unwrap();
+
+    assert_that!(output.status.code())
+        .named(&String::from_utf8_lossy(&output.stderr))
+        .is_some()
+        .is_equal_to(0);
+    insta::assert_json_snapshot!(
+        format!("identity_{noun}_option"),
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    );
+    assert_that!(std::fs::read(&sensitive).unwrap()).is_equal_to(before);
+    platform.assert_calls(1);
 }
 
 #[rstest]
