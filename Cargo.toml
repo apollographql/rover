@@ -123,7 +123,7 @@ apollo-parser = "0.8"
 apollo-http-client = "0.7.0"
 
 # https://github.com/apollographql/federation-rs
-apollo-federation-types = { version = "=0.18.0-rc.1", features = ["json_schema"] }
+apollo-federation-types = { version = "=0.18.0-rc.2", features = ["json_schema"] }
 apollo-language-server = { version = "=0.11.0", default-features = false, features = ["tokio"] }
 
 # tree-sitter grammars for client extraction
