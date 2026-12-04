@@ -311,6 +311,7 @@ impl Dev {
                 supergraph_output,
                 self.opts.supergraph_opts.license.clone(),
                 graph_ref_setting,
+                stderr,
             )
             .await?
             .watch_for_changes(write_file_impl, composition_messages)
