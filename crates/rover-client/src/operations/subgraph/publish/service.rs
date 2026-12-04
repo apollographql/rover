@@ -6,8 +6,10 @@ use tower::Service;
 
 use crate::{
     operations::subgraph::publish::{
+        subgraph_publish_async_mutation, subgraph_publish_launch_result_query,
         subgraph_publish_launch_status_query,
-        types::{LaunchPoll, LaunchStatusInput},
+        types::{AsyncPublishResult, LaunchPoll, LaunchResult, LaunchStatusInput},
+        SubgraphPublishAsyncMutation, SubgraphPublishInput, SubgraphPublishLaunchResultQuery,
         SubgraphPublishLaunchStatusQuery,
     },
     shared::preview_poll::require_variant,
@@ -73,6 +75,116 @@ where
                 Some(launch) => LaunchPoll::Found(launch.into()),
                 None => LaunchPoll::NotFound,
             })
+        };
+        Box::pin(fut)
+    }
+}
+
+/// A [`Service`] that runs `publishSubgraphsAsyncBuild`, layered over the
+/// studio GraphQL service.
+#[derive(Clone)]
+pub(crate) struct SubgraphPublishAsync<S: Clone> {
+    inner: S,
+}
+
+impl<S: Clone> SubgraphPublishAsync<S> {
+    pub(crate) const fn new(inner: S) -> Self {
+        Self { inner }
+    }
+}
+
+impl<S, Fut> Service<SubgraphPublishInput> for SubgraphPublishAsync<S>
+where
+    S: Service<
+            GraphQLRequest<SubgraphPublishAsyncMutation>,
+            Response = subgraph_publish_async_mutation::ResponseData,
+            Error = GraphQLServiceError<subgraph_publish_async_mutation::ResponseData>,
+            Future = Fut,
+        > + Clone
+        + Send
+        + 'static,
+    Fut: Future<Output = Result<S::Response, S::Error>> + Send,
+{
+    type Response = AsyncPublishResult;
+    type Error = RoverClientError;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        tower::Service::<GraphQLRequest<SubgraphPublishAsyncMutation>>::poll_ready(
+            &mut self.inner,
+            cx,
+        )
+        .map_err(|err| RoverClientError::ServiceReady(Box::new(err)))
+    }
+
+    fn call(&mut self, input: SubgraphPublishInput) -> Self::Future {
+        let mut inner = replace_ready_service(&mut self.inner);
+        let fut = async move {
+            let graph_ref = input.graph_ref.clone();
+            let response_data = inner.call(GraphQLRequest::new(input.into())).await?;
+            response_data
+                .graph
+                .ok_or(RoverClientError::GraphNotFound { graph_ref })?
+                .publish_subgraphs_async_build
+                .ok_or(RoverClientError::MalformedResponse {
+                    null_field: "graph.publishSubgraphsAsyncBuild".to_string(),
+                })
+        };
+        Box::pin(fut)
+    }
+}
+
+/// A [`Service`] that reads a finished launch's build result and subgraph
+/// changes, layered over the studio GraphQL service.
+#[derive(Clone)]
+pub(crate) struct SubgraphPublishLaunchResult<S: Clone> {
+    inner: S,
+}
+
+impl<S: Clone> SubgraphPublishLaunchResult<S> {
+    pub(crate) const fn new(inner: S) -> Self {
+        Self { inner }
+    }
+}
+
+impl<S, Fut> Service<LaunchStatusInput> for SubgraphPublishLaunchResult<S>
+where
+    S: Service<
+            GraphQLRequest<SubgraphPublishLaunchResultQuery>,
+            Response = subgraph_publish_launch_result_query::ResponseData,
+            Error = GraphQLServiceError<subgraph_publish_launch_result_query::ResponseData>,
+            Future = Fut,
+        > + Clone
+        + Send
+        + 'static,
+    Fut: Future<Output = Result<S::Response, S::Error>> + Send,
+{
+    type Response = Option<LaunchResult>;
+    type Error = RoverClientError;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        tower::Service::<GraphQLRequest<SubgraphPublishLaunchResultQuery>>::poll_ready(
+            &mut self.inner,
+            cx,
+        )
+        .map_err(|err| RoverClientError::ServiceReady(Box::new(err)))
+    }
+
+    fn call(&mut self, input: LaunchStatusInput) -> Self::Future {
+        let mut inner = replace_ready_service(&mut self.inner);
+        let fut = async move {
+            let response_data = inner.call(GraphQLRequest::new(input.into())).await?;
+            Ok(response_data
+                .graph
+                .and_then(|graph| graph.variant)
+                .and_then(|variant| variant.launch))
         };
         Box::pin(fut)
     }

@@ -76,6 +76,12 @@ pub struct Publish {
     /// than failing scripts that pass it.
     #[arg(long, hide = true)]
     background: bool,
+
+    /// Hidden while async publish is tested: publish with `publishSubgraphsAsyncBuild`, which
+    /// returns once the launch starts, then poll the launch instead of holding the request open
+    /// while GraphOS builds the supergraph.
+    #[arg(long = "async", hide = true)]
+    async_publish: bool,
 }
 
 const BACKGROUND_DEPRECATION_WARNING: &str = "Warning: `--background` has moved to `rover subgraph check --background`, and will be removed from `rover subgraph publish` in a future version. It has no effect here: `publish --check` always waits for the check, because the check decides whether the publish happens.";
@@ -209,20 +215,25 @@ impl Publish {
 
         tracing::debug!("Publishing \n{}", &schema);
 
-        let publish_response = publish::run(
-            SubgraphPublishInput {
-                graph_ref: self.graph.graph_ref.clone(),
-                subgraph: self.subgraph.subgraph_name.clone(),
-                url,
-                schema,
-                git_context,
-                convert_to_federated_graph: self.convert,
-                changelog_message: self.changelog_message.clone(),
-            },
-            &client,
-            Some(checks_timeout_seconds),
-        )
-        .await?;
+        let publish_input = SubgraphPublishInput {
+            graph_ref: self.graph.graph_ref.clone(),
+            subgraph: self.subgraph.subgraph_name.clone(),
+            url,
+            schema,
+            git_context,
+            convert_to_federated_graph: self.convert,
+            changelog_message: self.changelog_message.clone(),
+        };
+        let publish_response = if self.async_publish {
+            publish::run_async(
+                publish_input,
+                &client,
+                checks_timeout_seconds.max(publish::ASYNC_PUBLISH_LAUNCH_TIMEOUT_SECONDS),
+            )
+            .await?
+        } else {
+            publish::run(publish_input, &client, Some(checks_timeout_seconds)).await?
+        };
 
         let launches_output = PublishLaunchesOutput::new(&publish_response)
             .include_contract_checks(self.check_config.include_contract_checks);

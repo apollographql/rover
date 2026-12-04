@@ -1,0 +1,23 @@
+mutation SubgraphPublishAsyncMutation(
+  $graph_id: ID!
+  $variant: String!
+  $revision: String!
+  $subgraph_inputs: [PublishSubgraphsSubgraphInput!]!
+  $git_context: GitContextInput!
+) {
+  graph(id: $graph_id) {
+    publishSubgraphsAsyncBuild(
+      graphVariant: $variant
+      revision: $revision
+      subgraphInputs: $subgraph_inputs
+      gitContext: $git_context
+    ) {
+      launch {
+        id
+      }
+      launchCliCopy
+      launchUrl
+      isNewLaunch
+    }
+  }
+}

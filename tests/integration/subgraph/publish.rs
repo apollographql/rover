@@ -487,3 +487,163 @@ fn subgraph_publish_check_failure_is_e043_with_the_check_result() {
     let json: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_json_snapshot!(json);
 }
+
+const ASYNC_PUBLISH_RESPONSE: &str = r#"{"data":{"graph":{"publishSubgraphsAsyncBuild":{
+    "launch":{"id":"launch-1"},
+    "launchUrl":"https://studio.apollographql.com/graph/my-graph/launches/launch-1",
+    "launchCliCopy":null,
+    "isNewLaunch":true
+}}}}"#;
+
+const ASYNC_PUBLISH_REUSED_LAUNCH_RESPONSE: &str = r#"{"data":{"graph":{"publishSubgraphsAsyncBuild":{
+    "launch":{"id":"launch-1"},
+    "launchUrl":null,
+    "launchCliCopy":null,
+    "isNewLaunch":false
+}}}}"#;
+
+const LAUNCH_RESULT_SUCCESS_RESPONSE: &str = r#"{"data":{"graph":{"variant":{"launch":{
+    "isPublished":true,
+    "subgraphChanges":[{"name":"my-subgraph","type":"MODIFICATION"}],
+    "build":{"result":{"__typename":"BuildSuccess","coreSchema":{"apiHash":"123456"}}}
+}}}}}"#;
+
+const LAUNCH_RESULT_COMPOSITION_FAILURE_RESPONSE: &str = r#"{"data":{"graph":{"variant":{"launch":{
+    "isPublished":false,
+    "subgraphChanges":[{"name":"my-subgraph","type":"MODIFICATION"}],
+    "build":{"result":{"__typename":"BuildFailure","errorMessages":[
+        {"code":"INVALID_GRAPHQL","message":"Unknown type \"Foo\"."}
+    ]}}
+}}}}}"#;
+
+/// Runs `rover subgraph publish --async` against a mock Studio server stubbing the
+/// async publish mutation, the launch status poll query and the launch result query, and
+/// asserts that the sync mutation is never sent.
+fn run_async_subgraph_publish(
+    publish_response: &str,
+    launch_result_response: &str,
+    extra_args: &[&str],
+) -> std::process::Output {
+    let server = MockServer::start();
+
+    let async_mutation_mock = server.mock(|when, then| {
+        when.method(POST)
+            .body_includes("SubgraphPublishAsyncMutation");
+        then.status(200)
+            .header("content-type", "application/json")
+            .body(publish_response);
+    });
+    let sync_mutation_mock = server.mock(|when, then| {
+        when.method(POST).body_includes("SubgraphPublishMutation");
+        then.status(500);
+    });
+    let launch_status_mock = server.mock(|when, then| {
+        when.method(POST)
+            .body_includes("SubgraphPublishLaunchStatusQuery");
+        then.status(200)
+            .header("content-type", "application/json")
+            .body(LAUNCH_STATUS_NO_DOWNSTREAM_RESPONSE);
+    });
+    let launch_result_mock = server.mock(|when, then| {
+        when.method(POST)
+            .body_includes("SubgraphPublishLaunchResultQuery");
+        then.status(200)
+            .header("content-type", "application/json")
+            .body(launch_result_response);
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let schema = temp.path().join("schema.graphql");
+    fs::write(&schema, "type Query { hello: String }").unwrap();
+
+    let output = Command::cargo_bin("rover")
+        .unwrap()
+        .env("APOLLO_KEY", "testkey")
+        .env("APOLLO_REGISTRY_URL", server.base_url())
+        .args([
+            "subgraph",
+            "publish",
+            "my-graph@current",
+            "--name",
+            "my-subgraph",
+        ])
+        .arg("--schema")
+        .arg(&schema)
+        .arg("--no-url")
+        .arg("--async")
+        .args(extra_args)
+        .output()
+        .unwrap();
+
+    async_mutation_mock.assert();
+    sync_mutation_mock.assert_calls(0);
+    launch_status_mock.assert();
+    launch_result_mock.assert();
+    output
+}
+
+#[test]
+#[serial]
+fn subgraph_publish_async_reports_the_launch_result_in_json() {
+    let output = run_async_subgraph_publish(
+        ASYNC_PUBLISH_RESPONSE,
+        LAUNCH_RESULT_SUCCESS_RESPONSE,
+        &["--format", "json"],
+    );
+
+    assert!(
+        output.status.success(),
+        "expected a zero exit code; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["data"]["api_schema_hash"], "123456");
+    assert_eq!(json["data"]["supergraph_was_updated"], true);
+    assert_eq!(json["data"]["subgraph_was_created"], false);
+    assert_eq!(json["data"]["subgraph_was_updated"], true);
+    assert_eq!(json["data"]["launch_status"], "COMPLETED");
+    assert_eq!(json["error"], Value::Null);
+}
+
+#[test]
+#[serial]
+fn subgraph_publish_async_reports_composition_errors_like_sync_publish() {
+    let output = run_async_subgraph_publish(
+        ASYNC_PUBLISH_RESPONSE,
+        LAUNCH_RESULT_COMPOSITION_FAILURE_RESPONSE,
+        &["--format", "json"],
+    );
+
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["data"]["supergraph_was_updated"], false);
+    assert_eq!(json["data"]["api_schema_hash"], Value::Null);
+    assert!(
+        json.to_string().contains("Unknown type"),
+        "expected the composition error in the output: {json}"
+    );
+}
+
+#[test]
+#[serial]
+fn subgraph_publish_async_reports_a_reused_launch_as_not_updated() {
+    let output = run_async_subgraph_publish(
+        ASYNC_PUBLISH_REUSED_LAUNCH_RESPONSE,
+        LAUNCH_RESULT_SUCCESS_RESPONSE,
+        &[],
+    );
+
+    assert!(
+        output.status.success(),
+        "expected a zero exit code; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        text.contains("'my-subgraph' subgraph was NOT updated because no changes were detected"),
+        "expected the unchanged-subgraph message: {text}"
+    );
+}
