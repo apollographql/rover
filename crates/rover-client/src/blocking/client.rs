@@ -9,6 +9,7 @@ use reqwest::{
     header::{HeaderMap, HeaderValue},
     Client as ReqwestClient, Response, StatusCode,
 };
+use rover_graphql::CredentialRejection;
 use rover_http::{
     retry::is_retryable_status,
     trace::{log_attempt_outcome, stamp, TraceId},
@@ -294,10 +295,6 @@ impl GraphQLClient {
     }
 }
 
-/// Studio's response to any rejected credential. The status is in the message because it never
-/// was a status on the response: Studio answers `200` and puts the status line in the body.
-const REJECTED_CREDENTIAL_MESSAGE: &str = "406: Not Acceptable";
-
 fn handle_graphql_body_errors(
     errors: Vec<GraphQLError>,
     endpoint_kind: EndpointKind,
@@ -310,10 +307,8 @@ fn handle_graphql_body_errors(
         // refines this where it can. Only Studio speaks this protocol: a customer's own
         // subgraph could return the same message for unrelated reasons.
         // See https://github.com/apollographql/rover/issues/1171.
-        let credential_rejected = endpoint_kind == EndpointKind::ApolloStudio
-            && errors
-                .iter()
-                .any(|error| error.message == REJECTED_CREDENTIAL_MESSAGE);
+        let credential_rejected =
+            endpoint_kind == EndpointKind::ApolloStudio && errors.rejects_credential();
         if credential_rejected {
             Err(RoverClientError::InvalidKey)
         } else {
@@ -349,6 +344,7 @@ mod tests {
     use std::error::Error;
 
     use httpmock::prelude::*;
+    use rover_graphql::REJECTED_CREDENTIAL_MESSAGE;
 
     use super::*;
 
@@ -388,6 +384,18 @@ mod tests {
             },
             rejected_credential_error(),
         ];
+        let error = handle_graphql_body_errors(errors, EndpointKind::ApolloStudio).unwrap_err();
+        assert!(matches!(error, RoverClientError::InvalidKey));
+    }
+
+    #[test]
+    fn it_returns_invalid_key_for_a_rejection_message_the_tower_client_also_recognizes() {
+        let errors = vec![GraphQLError {
+            message: "Unauthorized: Invalid credentials provided".to_string(),
+            locations: None,
+            extensions: None,
+            path: None,
+        }];
         let error = handle_graphql_body_errors(errors, EndpointKind::ApolloStudio).unwrap_err();
         assert!(matches!(error, RoverClientError::InvalidKey));
     }

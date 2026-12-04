@@ -280,6 +280,9 @@ where
         let mut client = std::mem::replace(&mut self.inner, cloned);
 
         let url = self.endpoint.clone();
+        // A service without its own endpoint talks to Studio. Only Studio's errors can reject a
+        // credential; a customer's endpoint could return the same messages for other reasons.
+        let studio = url.is_none();
 
         let fut = async move {
             let body = Q::build_query(req.into_inner());
@@ -315,18 +318,14 @@ where
                 })?;
 
             if let Some(errors) = graphql_response.errors {
-                let friendly_errors_detail = SimplifiedErrorList::from(&errors).errors;
-
                 // Checked once, regardless of whether the response also carried a
                 // `data` field - a credential rejection is a credential rejection
                 // whether or not the server happened to include `"data": null` or
                 // omit the field entirely.
-                if friendly_errors_detail.iter().any(|message| {
-                    let message = message.to_lowercase();
-                    message.contains("unauthorized") || message.contains("invalid credentials")
-                }) {
+                if studio && errors.rejects_credential() {
                     return Err(GraphQLServiceError::InvalidCredentials {});
                 }
+                let friendly_errors_detail = SimplifiedErrorList::from(&errors).errors;
 
                 match graphql_response.data {
                     Some(data) => Err(GraphQLServiceError::PartialError {
@@ -544,6 +543,7 @@ mod tests {
     #[case::invalid_credentials_only("Invalid credentials provided")]
     #[case::both("Unauthorized: Invalid credentials provided")]
     #[case::mixed_case("UNAUTHORIZED: INVALID CREDENTIALS PROVIDED")]
+    #[case::studio_status_message("406: Not Acceptable")]
     #[tokio::test]
     pub async fn test_invalid_credentials_with_null_data(#[case] message: &str) -> Result<()> {
         let message = message.to_string();
@@ -578,6 +578,51 @@ mod tests {
         assert_that!(result)
             .is_err()
             .matches(|err| matches!(err, GraphQLServiceError::InvalidCredentials()));
+        Ok(())
+    }
+
+    // A customer's own endpoint can say "unauthorized" about its own auth. That's the
+    // endpoint's error, not a rejection of the user's Apollo credential.
+    #[rstest]
+    #[case::unauthorized("Unauthorized")]
+    #[case::studio_status_message("406: Not Acceptable")]
+    #[tokio::test]
+    pub async fn test_a_customer_endpoint_never_rejects_the_apollo_credential(
+        #[case] message: &str,
+    ) -> Result<()> {
+        let message = message.to_string();
+        let error = graphql_client::Error {
+            message: message.clone(),
+            locations: None,
+            path: None,
+            extensions: None,
+        };
+        let body = serde_json::to_vec(&graphql_client::Response::<TestQueryResponse> {
+            data: None,
+            errors: Some(vec![error.clone()]),
+            extensions: None,
+        })?;
+        let mut mock = MockHttpService::new();
+        expect_poll_ready!(mock);
+        mock.expect_call().returning(move |_| {
+            future::ready(Ok(http::Response::builder()
+                .body(Full::new(Bytes::from(body.clone())))
+                .unwrap()))
+        });
+
+        let service = GraphQLService::new(
+            Some(Url::parse("http://example.com/graphql")?),
+            MockCloneService::new(mock),
+        );
+        let request: GraphQLRequest<TestQuery> =
+            GraphQLRequest::new(TestQueryVariables { variable: 7 });
+        let result = service.oneshot(request).await;
+
+        let errors = match result {
+            Err(GraphQLServiceError::NoData(errors)) => Some(errors),
+            _ => None,
+        };
+        assert_that!(errors).is_equal_to(Some(vec![error]));
         Ok(())
     }
 
