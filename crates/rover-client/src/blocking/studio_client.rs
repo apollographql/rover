@@ -4,27 +4,60 @@ use graphql_client::GraphQLQuery;
 use houston::{Credential, CredentialOrigin};
 use reqwest::{
     header::{HeaderMap, HeaderValue},
-    Client as ReqwestClient,
+    Client as ReqwestClient, ResponseBuilderExt,
 };
-use rover_graphql::{GraphQLLayer, GraphQLService};
+use rover_auth::{
+    external_auth::{ExternalAuthError, ExternalAuthLayer, ExternalAuthPolicy},
+    external_token::{
+        ExternalAccessToken, ExternalTokenError, ExternalTokenOrigin, ExternalTokenSource,
+    },
+};
+use rover_graphql::{GraphQLLayer, GraphQLService, GraphQLServiceError};
 use rover_http::{
     retry::{retry_with_attempt_timeout, RetryPolicy},
     timeout::TimeoutLayer,
     trace::{process_trace_id, TraceId, TraceparentLayer},
-    HttpService, ReqwestService,
+    BodyExt, HttpService, ReqwestService,
 };
 use rover_studio::service::{
     permission_denied::PermissionDeniedLayer, rejected_credential::RejectedCredentialLayer,
     HttpStudioServiceError, HttpStudioServiceLayer,
 };
-use tower::{retry::RetryLayer, util::BoxCloneServiceLayer, ServiceBuilder, ServiceExt};
+use tower::{retry::RetryLayer, util::BoxCloneServiceLayer, Service, ServiceBuilder, ServiceExt};
 use url::Url;
 
+use super::external::{BodyRejectionLayer, ExternalTokenCapture};
 use crate::{
     blocking::{GraphQLClient, CLIENT_NAME},
     error::EndpointKind,
     RoverClientError,
 };
+
+enum StudioCredential {
+    Stored(Credential),
+    External(ExternalTokenSource),
+}
+
+/// Where a [`StudioClient`]'s credential came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StudioCredentialOrigin {
+    /// A credential Rover resolved from a profile, the environment, or an OAuth exchange.
+    Stored(CredentialOrigin),
+    /// A token file that another application owns.
+    External(ExternalTokenOrigin),
+}
+
+impl From<CredentialOrigin> for StudioCredentialOrigin {
+    fn from(origin: CredentialOrigin) -> Self {
+        Self::Stored(origin)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ExternalRetry {
+    Standard,
+    Never,
+}
 
 #[derive(thiserror::Error, Debug)]
 pub enum InitStudioServiceError {
@@ -44,7 +77,7 @@ impl From<InitStudioServiceError> for RoverClientError {
 
 /// Represents a client for making GraphQL requests to Apollo Studio.
 pub struct StudioClient {
-    pub credential: Credential,
+    credential: StudioCredential,
     graphql_endpoint: String,
     client: GraphQLClient,
     reqwest_client: ReqwestClient,
@@ -52,6 +85,45 @@ pub struct StudioClient {
     is_sudo: bool,
     retry_period: Duration,
     trace_id: TraceId,
+    external_attempt_timeout: Duration,
+}
+
+#[bon::bon]
+impl StudioClient {
+    /// Constructs a client without reading or caching the application-owned token.
+    ///
+    /// The HTTP client is built from `client_builder` with redirects disabled, whatever the
+    /// builder says, so the token can never follow a redirect away from the configured
+    /// Platform API endpoint.
+    ///
+    /// `attempt_timeout` is the default network deadline for each external-authentication
+    /// attempt, without timing source reads. Set it from the caller's configured network
+    /// timeout; explicit operation-specific timeouts take precedence.
+    #[builder(finish_fn = build)]
+    pub fn external(
+        source: ExternalTokenSource,
+        graphql_endpoint: &str,
+        version: &str,
+        is_sudo: bool,
+        client_builder: reqwest::ClientBuilder,
+        retry_period: Duration,
+        #[builder(default = DEFAULT_ATTEMPT_TIMEOUT)] attempt_timeout: Duration,
+    ) -> Result<StudioClient, InitStudioServiceError> {
+        let client = client_builder
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        Ok(StudioClient {
+            external_attempt_timeout: attempt_timeout,
+            ..Self::with_credential(
+                StudioCredential::External(source),
+                graphql_endpoint,
+                version,
+                is_sudo,
+                client,
+                retry_period,
+            )
+        })
+    }
 }
 
 impl StudioClient {
@@ -59,6 +131,24 @@ impl StudioClient {
     /// For use in Rover, the `uri` is usually going to be to Apollo Studio
     pub fn new(
         credential: Credential,
+        graphql_endpoint: &str,
+        version: &str,
+        is_sudo: bool,
+        client: ReqwestClient,
+        retry_period: Duration,
+    ) -> StudioClient {
+        Self::with_credential(
+            StudioCredential::Stored(credential),
+            graphql_endpoint,
+            version,
+            is_sudo,
+            client,
+            retry_period,
+        )
+    }
+
+    fn with_credential(
+        credential: StudioCredential,
         graphql_endpoint: &str,
         version: &str,
         is_sudo: bool,
@@ -76,6 +166,7 @@ impl StudioClient {
             is_sudo,
             retry_period,
             trace_id,
+            external_attempt_timeout: DEFAULT_ATTEMPT_TIMEOUT,
         }
     }
 
@@ -99,6 +190,11 @@ impl StudioClient {
         &self,
         variables: Q::Variables,
     ) -> Result<Q::ResponseData, RoverClientError> {
+        if let StudioCredential::External(source) = &self.credential {
+            return self
+                .post_external::<Q>(source, variables, ExternalRetry::Standard)
+                .await;
+        }
         let mut header_map = self.build_studio_headers()?;
         self.client
             .post::<Q>(variables, &mut header_map, EndpointKind::ApolloStudio)
@@ -114,6 +210,11 @@ impl StudioClient {
         &self,
         variables: Q::Variables,
     ) -> Result<Q::ResponseData, RoverClientError> {
+        if let StudioCredential::External(source) = &self.credential {
+            return self
+                .post_external::<Q>(source, variables, ExternalRetry::Never)
+                .await;
+        }
         let mut header_map = self.build_studio_headers()?;
         self.client
             .post_no_retry::<Q>(variables, &mut header_map, EndpointKind::ApolloStudio)
@@ -142,11 +243,16 @@ impl StudioClient {
         &self,
         err: RoverClientError,
     ) -> RoverClientError {
-        match err {
-            RoverClientError::InvalidKey if self.credential.has_malformed_api_key() => {
+        match (&self.credential, err) {
+            (StudioCredential::Stored(credential), RoverClientError::InvalidKey)
+                if credential.has_malformed_api_key() =>
+            {
                 RoverClientError::MalformedKey
             }
-            err => err,
+            (StudioCredential::External(_), RoverClientError::InvalidKey) => {
+                RoverClientError::ExternalAuth(ExternalAuthError::Rejected)
+            }
+            (_, err) => err,
         }
     }
 
@@ -172,18 +278,20 @@ impl StudioClient {
         let client_version = HeaderValue::from_str(&self.version)?;
         headers.insert("apollographql-client-version", client_version);
 
-        match &self.credential.origin {
-            CredentialOrigin::OauthAuthorizationPkce(_)
-            | CredentialOrigin::OauthClientCredentials => {
-                let mut auth =
-                    HeaderValue::from_str(&format!("Bearer {}", self.credential.api_key))?;
-                auth.set_sensitive(true);
-                headers.insert(reqwest::header::AUTHORIZATION, auth);
-            }
-            CredentialOrigin::EnvVar | CredentialOrigin::ConfigFile(_) => {
-                let mut api_key = HeaderValue::from_str(&self.credential.api_key)?;
-                api_key.set_sensitive(true);
-                headers.insert("x-api-key", api_key);
+        if let StudioCredential::Stored(credential) = &self.credential {
+            match &credential.origin {
+                CredentialOrigin::OauthAuthorizationPkce(_)
+                | CredentialOrigin::OauthClientCredentials => {
+                    let mut auth =
+                        HeaderValue::from_str(&format!("Bearer {}", credential.api_key))?;
+                    auth.set_sensitive(true);
+                    headers.insert(reqwest::header::AUTHORIZATION, auth);
+                }
+                CredentialOrigin::EnvVar | CredentialOrigin::ConfigFile(_) => {
+                    let mut api_key = HeaderValue::from_str(&credential.api_key)?;
+                    api_key.set_sensitive(true);
+                    headers.insert("x-api-key", api_key);
+                }
             }
         }
 
@@ -194,8 +302,19 @@ impl StudioClient {
         Ok(headers)
     }
 
-    pub fn get_credential_origin(&self) -> CredentialOrigin {
-        self.credential.origin.clone()
+    pub fn get_credential_origin(&self) -> StudioCredentialOrigin {
+        match &self.credential {
+            StudioCredential::Stored(credential) => credential.origin.clone().into(),
+            StudioCredential::External(source) => StudioCredentialOrigin::External(source.origin()),
+        }
+    }
+
+    /// The external source, if selected. Inspecting it does not read its file.
+    pub const fn external_token_source(&self) -> Option<&ExternalTokenSource> {
+        match &self.credential {
+            StudioCredential::Stored(_) => None,
+            StudioCredential::External(source) => Some(source),
+        }
     }
 
     /// A Studio GraphQL service that retries on transient failures (timeouts, 5xx, a dropped
@@ -204,6 +323,19 @@ impl StudioClient {
     pub fn studio_graphql_service(
         &self,
     ) -> Result<GraphQLService<HttpService>, InitStudioServiceError> {
+        let credential = match &self.credential {
+            StudioCredential::Stored(credential) => credential,
+            StudioCredential::External(source) => {
+                return Ok(GraphQLService::new(
+                    None,
+                    self.external_service(
+                        source,
+                        ExternalRetry::Standard,
+                        self.external_attempt_timeout,
+                    )?,
+                ));
+            }
+        };
         let service = ServiceBuilder::new()
             .layer(GraphQLLayer::default())
             .layer(BoxCloneServiceLayer::new(
@@ -213,11 +345,11 @@ impl StudioClient {
                 ServiceBuilder::new()
                     .layer(HttpStudioServiceLayer::new(
                         Url::from_str(&self.graphql_endpoint)?,
-                        self.credential.clone(),
+                        credential.clone(),
                         self.version.to_string(),
                         self.is_sudo,
                     )?)
-                    .layer(RejectedCredentialLayer::new(self.credential.clone()))
+                    .layer(RejectedCredentialLayer::new(credential.clone()))
                     .into_inner(),
             ))
             .layer(RetryLayer::new(RetryPolicy::new(self.retry_period)))
@@ -250,6 +382,15 @@ impl StudioClient {
         &self,
         attempt_timeout: Duration,
     ) -> Result<GraphQLService<HttpService>, InitStudioServiceError> {
+        let credential = match &self.credential {
+            StudioCredential::Stored(credential) => credential,
+            StudioCredential::External(source) => {
+                return Ok(GraphQLService::new(
+                    None,
+                    self.external_service(source, ExternalRetry::Standard, attempt_timeout)?,
+                ));
+            }
+        };
         let service = ServiceBuilder::new()
             .layer(GraphQLLayer::default())
             .layer(BoxCloneServiceLayer::new(
@@ -259,12 +400,12 @@ impl StudioClient {
                 ServiceBuilder::new()
                     .layer(HttpStudioServiceLayer::new(
                         Url::from_str(&self.graphql_endpoint)?,
-                        self.credential.clone(),
+                        credential.clone(),
                         self.version.to_string(),
                         self.is_sudo,
                     )?)
-                    .layer(RejectedCredentialLayer::new(self.credential.clone()))
-                    .layer(PermissionDeniedLayer)
+                    .layer(RejectedCredentialLayer::new(credential.clone()))
+                    .layer(PermissionDeniedLayer::new())
                     .into_inner(),
             ))
             .layer(retry_with_attempt_timeout(
@@ -282,6 +423,33 @@ impl StudioClient {
         Ok(service)
     }
 
+    /// Observes the actual external token for an explicitly unmasked identity lookup.
+    ///
+    /// Make a fresh `capture` for each lookup and read it with
+    /// [`ExternalTokenCapture::take_for`], which yields the token only for a successful lookup.
+    /// Ordinary operations must use the non-capturing constructors. Stored credentials are
+    /// unchanged.
+    pub fn studio_graphql_service_with_external_token_capture(
+        &self,
+        capture: ExternalTokenCapture,
+        attempt_timeout: Duration,
+    ) -> Result<GraphQLService<HttpService>, InitStudioServiceError> {
+        match &self.credential {
+            StudioCredential::External(source) => {
+                let source = source
+                    .clone()
+                    .map_response(move |token| capture.observe(token));
+                Ok(GraphQLService::new(
+                    None,
+                    self.external_service(&source, ExternalRetry::Standard, attempt_timeout)?,
+                ))
+            }
+            StudioCredential::Stored(_) => {
+                self.studio_graphql_service_with_attempt_timeout(attempt_timeout)
+            }
+        }
+    }
+
     /// A Studio GraphQL service bounded by a single per-attempt `timeout`, with **no retry** -
     /// for a non-idempotent mutation where a retried attempt could double the effect of a
     /// request the server already committed (e.g. `createOAuthClient`, `rotateOAuthClientSecret`,
@@ -292,6 +460,15 @@ impl StudioClient {
         &self,
         timeout: Duration,
     ) -> Result<GraphQLService<HttpService>, InitStudioServiceError> {
+        let credential = match &self.credential {
+            StudioCredential::Stored(credential) => credential,
+            StudioCredential::External(source) => {
+                return Ok(GraphQLService::new(
+                    None,
+                    self.external_service(source, ExternalRetry::Never, timeout)?,
+                ));
+            }
+        };
         let service = ServiceBuilder::new()
             .layer(GraphQLLayer::default())
             .layer(BoxCloneServiceLayer::new(
@@ -305,12 +482,12 @@ impl StudioClient {
                 ServiceBuilder::new()
                     .layer(HttpStudioServiceLayer::new(
                         Url::from_str(&self.graphql_endpoint)?,
-                        self.credential.clone(),
+                        credential.clone(),
                         self.version.to_string(),
                         self.is_sudo,
                     )?)
-                    .layer(RejectedCredentialLayer::new(self.credential.clone()))
-                    .layer(PermissionDeniedLayer)
+                    .layer(RejectedCredentialLayer::new(credential.clone()))
+                    .layer(PermissionDeniedLayer::new())
                     .into_inner(),
             ))
             // No retry layer is present, so unlike `studio_graphql_service`, there's no ordering
@@ -326,6 +503,134 @@ impl StudioClient {
         Ok(service)
     }
 
+    /// An authenticated HTTP service without transient retries.
+    ///
+    /// External credentials still allow the one safe resend following a status rejection.
+    /// Each call is an independent operation; callers must not wrap it in another retry layer.
+    ///
+    /// The two credential kinds differ in how they report failures. For an external credential,
+    /// a rejection or a 403 is returned as an [`ExternalAuthError`]. For a stored credential, a
+    /// rejection is an error but a 403 is returned as a response, as it always has been for this
+    /// service's existing callers.
+    pub fn authenticated_http_service(
+        &self,
+        attempt_timeout: Duration,
+    ) -> Result<HttpService, InitStudioServiceError> {
+        match &self.credential {
+            StudioCredential::External(source) => {
+                self.external_service(source, ExternalRetry::Never, attempt_timeout)
+            }
+            StudioCredential::Stored(credential) => Ok(ServiceBuilder::new()
+                .layer(HttpStudioServiceLayer::new(
+                    Url::parse(&self.graphql_endpoint)?,
+                    credential.clone(),
+                    self.version.clone(),
+                    self.is_sudo,
+                )?)
+                .layer(RejectedCredentialLayer::new(credential.clone()))
+                .layer(TimeoutLayer::new(attempt_timeout))
+                .layer(TraceparentLayer::new(self.trace_id))
+                .service(
+                    ReqwestService::builder()
+                        .client(self.reqwest_client.clone())
+                        .build()?,
+                )
+                .boxed_clone()),
+        }
+    }
+
+    fn external_service<T>(
+        &self,
+        source: &T,
+        retry: ExternalRetry,
+        attempt_timeout: Duration,
+    ) -> Result<HttpService, InitStudioServiceError>
+    where
+        T: Service<(), Response = ExternalAccessToken, Error = ExternalTokenError>
+            + Clone
+            + Send
+            + 'static,
+        T::Future: Send,
+    {
+        let endpoint = Url::parse(&self.graphql_endpoint)?;
+        let policy = match retry {
+            ExternalRetry::Standard => {
+                ExternalAuthPolicy::with_transient_retries(RetryPolicy::new(self.retry_period))
+            }
+            ExternalRetry::Never => ExternalAuthPolicy::without_transient_retries(),
+        };
+        Ok(ServiceBuilder::new()
+            .layer(HttpStudioServiceLayer::without_credential(
+                endpoint,
+                self.version.clone(),
+                self.is_sudo,
+            )?)
+            // Above retry, so neither a permission denial nor a rejection reported in a response
+            // body is sent again. The policy below reports rejections by status.
+            .layer(PermissionDeniedLayer::with_error(
+                ExternalAuthError::PermissionDenied,
+            ))
+            .layer(BodyRejectionLayer)
+            // The policy is cloned per call, so its single resend belongs to one operation.
+            .layer(RetryLayer::new(policy))
+            // Authentication sits between retry and timeout, rather than using
+            // `retry_with_attempt_timeout`, so source reads stay outside the per-attempt timeout.
+            .layer(ExternalAuthLayer::new(source.clone()))
+            .layer(TimeoutLayer::new(attempt_timeout))
+            .layer(TraceparentLayer::new(self.trace_id))
+            .service(
+                ReqwestService::builder()
+                    .client(self.reqwest_client.clone())
+                    .build()?,
+            )
+            .boxed_clone())
+    }
+
+    async fn post_external<Q: GraphQLQuery>(
+        &self,
+        source: &ExternalTokenSource,
+        variables: Q::Variables,
+        retry: ExternalRetry,
+    ) -> Result<Q::ResponseData, RoverClientError> {
+        let body = serde_json::to_vec(&Q::build_query(variables))?;
+        let request = http::Request::builder()
+            .method(http::Method::POST)
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(http_body_util::Full::new(bytes::Bytes::from(body)))
+            .map_err(|error| RoverClientError::ServiceReady(Box::new(error)))?;
+        let response = self
+            .external_service(source, retry, self.external_attempt_timeout)?
+            .oneshot(request)
+            .await
+            .map_err(|error| {
+                RoverClientError::studio_service(GraphQLServiceError::<()>::UpstreamService(
+                    Box::new(error),
+                ))
+            })?;
+        let (mut parts, body) = response.into_parts();
+        let Ok(collected) = body.collect().await;
+        let bytes = collected.to_bytes();
+        // Without a URL, reqwest reports a placeholder in status errors instead of the endpoint.
+        let (with_url, ()) = http::Response::builder()
+            .url(Url::parse(&self.graphql_endpoint).map_err(InitStudioServiceError::from)?)
+            .body(())
+            .map_err(|error| RoverClientError::ServiceReady(Box::new(error)))?
+            .into_parts();
+        parts.extensions.extend(with_url.extensions);
+        let response = reqwest::Response::from(http::Response::from_parts(
+            parts,
+            reqwest::Body::from(bytes),
+        ))
+        .error_for_status()
+        .map_err(|source| RoverClientError::SendRequest {
+            source,
+            endpoint_kind: EndpointKind::ApolloStudio,
+        })?;
+        GraphQLClient::handle_response::<Q>(response, EndpointKind::ApolloStudio)
+            .await
+            .map_err(|error| self.refine_rejected_credential_error(error))
+    }
+
     pub fn http_service(&self) -> Result<HttpService, RoverClientError> {
         let service = ServiceBuilder::new()
             .layer(TraceparentLayer::new(self.trace_id))
@@ -339,6 +644,9 @@ impl StudioClient {
         Ok(service)
     }
 }
+
+// Without operation-specific latency data, retain the CLI's conservative standard timeout.
+const DEFAULT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[cfg(test)]
 mod tests {
