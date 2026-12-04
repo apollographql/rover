@@ -10,12 +10,12 @@ use crate::{
     RoverError,
     command::install::{PluginProvenance, PluginSource},
     error::RoverErrorCode,
-    plugin::version::PluginName,
+    plugin::{lockfile::LockedPlugin, version::PluginName},
 };
 
 /// What an install of several plugins did, counted for its summary line.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct Tally {
+pub(in crate::command::plugin) struct Tally {
     pub(super) installed: usize,
     pub(super) already_installed: usize,
     /// The plugins that failed, in the order they were attempted.
@@ -26,7 +26,10 @@ impl Tally {
     /// The counts for `succeeded` and `failed`. A plugin used from an
     /// existing install because the registry couldn't be reached counts as
     /// already installed.
-    pub(super) fn of(succeeded: &[PluginProvenance], failed: Vec<PluginName>) -> Self {
+    pub(in crate::command::plugin) fn of(
+        succeeded: &[PluginProvenance],
+        failed: Vec<PluginName>,
+    ) -> Self {
         let installed = succeeded
             .iter()
             .filter(|plugin| plugin.source == PluginSource::Downloaded)
@@ -74,12 +77,16 @@ pub(crate) struct BatchInstallFailure {
     installed: Vec<PluginProvenance>,
     /// At least one, in the order the plugins were attempted.
     failed: Vec<RoverError>,
+    /// The lockfile entries a `rover plugin resolve` removed, for its
+    /// failures to report alongside what it installed. `None` for an
+    /// install, which removes none.
+    dropped: Option<Vec<LockedPlugin>>,
 }
 
 impl BatchInstallFailure {
     /// `failed` holds each plugin that failed and why; `None` when nothing
     /// did.
-    pub(super) fn new(
+    pub(in crate::command::plugin) fn new(
         installed: Vec<PluginProvenance>,
         failed: Vec<(PluginName, RoverError)>,
     ) -> Option<Self> {
@@ -91,7 +98,16 @@ impl BatchInstallFailure {
             tally: Tally::of(&installed, names),
             installed,
             failed,
+            dropped: None,
         })
+    }
+
+    /// This failure, also reporting the lockfile entries a resolve removed.
+    pub(in crate::command::plugin) fn with_dropped(self, dropped: Vec<LockedPlugin>) -> Self {
+        Self {
+            dropped: Some(dropped),
+            ..self
+        }
     }
 
     /// The first failure's code, which a script matching `error.code` sees.
@@ -110,15 +126,34 @@ impl BatchInstallFailure {
     /// `data`: every plugin that installed or was already installed, and
     /// every failure in the order the plugins were attempted.
     pub(crate) fn data_json(&self) -> Value {
-        json!({
+        let mut data = json!({
             "plugins": self.installed,
             "failed": self
                 .failed
                 .iter()
                 .map(RoverError::get_internal_error_json)
                 .collect::<Vec<_>>(),
-        })
+        });
+        if let Some(dropped) = &self.dropped {
+            data["dropped"] = dropped_json(dropped);
+        }
+        data
     }
+}
+
+/// `data.dropped`: each lockfile entry a resolve removed, with what it
+/// requested and what it resolved to.
+pub(in crate::command::plugin) fn dropped_json(dropped: &[LockedPlugin]) -> Value {
+    dropped
+        .iter()
+        .map(|entry| {
+            json!({
+                "name": entry.name,
+                "requested": entry.requested.to_string(),
+                "resolved": entry.resolved.to_string(),
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]

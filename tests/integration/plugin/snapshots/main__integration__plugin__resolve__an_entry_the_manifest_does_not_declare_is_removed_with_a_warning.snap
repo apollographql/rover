@@ -1,0 +1,27 @@
+---
+source: tests/integration/plugin/resolve.rs
+expression: run.json
+---
+{
+  "json_version": "1",
+  "data": {
+    "plugins": [
+      {
+        "name": "supergraph",
+        "version": "2.9.3",
+        "source": "installed",
+        "level": "project",
+        "path": "[project]/.rover/bin/supergraph-v2.9.3"
+      }
+    ],
+    "dropped": [
+      {
+        "name": "router",
+        "requested": "2",
+        "resolved": "2.1.0"
+      }
+    ],
+    "success": true
+  },
+  "error": null
+}
