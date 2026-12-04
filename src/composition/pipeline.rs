@@ -372,16 +372,15 @@ impl CompositionPipeline<state::Run> {
                 .map(|binary| binary.provenance().boxed())
         };
 
-        let supergraph_config_filepath = Utf8PathBuf::from_path_buf(
-            tempdir()
-                .map_err(|source| CompositionError::TempDir {
-                    source,
-                    provenance: provenance(),
-                })?
-                .path()
-                .join("supergraph.yaml"),
-        )
-        .expect("Unable to parse path");
+        // Dropping the `TempDir` deletes the directory, so it must stay bound until
+        // composition is done.
+        let temp_dir = tempdir().map_err(|source| CompositionError::TempDir {
+            source,
+            provenance: provenance(),
+        })?;
+        let supergraph_config_filepath =
+            Utf8PathBuf::from_path_buf(temp_dir.path().join("supergraph.yaml"))
+                .expect("Unable to parse path");
 
         let (fully_resolved_supergraph_config, errors) = self
             .state
@@ -615,7 +614,9 @@ mod tests {
     use speculoos::prelude::*;
 
     use super::*;
-    use crate::composition::supergraph::config::scenario::fed_one_pin_with_fed_two_subgraph_resolver;
+    use crate::composition::supergraph::config::scenario::{
+        fed_one_pin_with_fed_two_subgraph_resolver, fed_two_subgraph_resolver,
+    };
 
     fn exact(minor: u64) -> FederationVersion {
         FederationVersion::ExactFedTwo(semver::Version::new(2, minor, 3))
@@ -895,6 +896,59 @@ mod tests {
             result,
             Err(CompositionPipelineError::FederationOneUnsupported(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn compose_removes_its_temp_dir_when_done() {
+        use std::sync::Mutex;
+
+        use crate::utils::effect::{exec::MockExecCommand, write_file::MockWriteFile};
+
+        let (
+            resolver,
+            resolve_introspect_subgraph_factory,
+            fetch_remote_subgraph_factory,
+            supergraph_root,
+            _tmp,
+        ) = fed_two_subgraph_resolver(LatestFedTwo).await;
+
+        let pipeline = CompositionPipeline {
+            state: state::Run {
+                resolver,
+                supergraph_root,
+                federation_version_specified: true,
+                // Fails right after the config is written, so no real plugin is needed.
+                supergraph_binary: Err(InstallSupergraphError::LicenseNotAccepted),
+                resolve_introspect_subgraph_factory,
+                fetch_remote_subgraph_factory,
+                manifest_declarations: LayeredDeclarations::default(),
+            },
+        };
+
+        let written = Arc::new(Mutex::new(None));
+        // The real `FsWriteFile` creates missing parent directories, which hid the bug; the mock
+        // doesn't, so whether the directory existed at write time shows the `TempDir` was alive.
+        let mut write_file = MockWriteFile::new();
+        write_file.expect_write_file().times(1).returning({
+            let written = written.clone();
+            move |path, _| {
+                let dir = path.parent().unwrap().to_path_buf();
+                let existed = dir.exists();
+                *written.lock().unwrap() = Some((dir, existed));
+                Ok(())
+            }
+        });
+
+        let result = pipeline.compose(&MockExecCommand::new(), &write_file).await;
+
+        assert!(matches!(
+            result,
+            Err(CompositionError::ErrorUpdatingFederationVersion(
+                InstallSupergraphError::LicenseNotAccepted
+            ))
+        ));
+        let (dir, existed_while_writing) = written.lock().unwrap().clone().unwrap();
+        assert_that!((existed_while_writing, dir.exists())).is_equal_to((true, false));
     }
 
     const WITH_LINK: &str = "extend schema @link(url: \"https://specs.apollo.dev/federation/v2.3\", import: [\"@key\"])\ntype Query { a: Int }";
