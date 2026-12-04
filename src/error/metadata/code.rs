@@ -3,6 +3,7 @@ use std::{
     fmt::{self, Display},
 };
 
+use rover_auth::external_auth::ExternalAuthError;
 use serde::Serialize;
 use sputnik::Outcome;
 use strum_macros::{EnumIter, EnumString};
@@ -75,6 +76,20 @@ pub enum RoverErrorCode {
     E063,
     E064,
     E065,
+    E066,
+    E067,
+    E069,
+}
+
+impl From<&ExternalAuthError> for RoverErrorCode {
+    /// Every kind of source failure shares one code; its message names the failed check.
+    fn from(error: &ExternalAuthError) -> Self {
+        match error {
+            ExternalAuthError::Source(_) => Self::E066,
+            ExternalAuthError::Rejected => Self::E067,
+            ExternalAuthError::PermissionDenied => Self::E069,
+        }
+    }
 }
 
 impl Display for RoverErrorCode {
@@ -135,7 +150,10 @@ impl RoverErrorCode {
             | RoverErrorCode::E060
             | RoverErrorCode::E061
             | RoverErrorCode::E062
-            | RoverErrorCode::E064 => Outcome::UserError,
+            | RoverErrorCode::E064
+            | RoverErrorCode::E066
+            | RoverErrorCode::E067
+            | RoverErrorCode::E069 => Outcome::UserError,
             RoverErrorCode::E004
             | RoverErrorCode::E028
             | RoverErrorCode::E031
@@ -423,6 +441,18 @@ impl RoverErrorCode {
             (
                 RoverErrorCode::E065,
                 include_str!("./codes/E065.md").to_string(),
+            ),
+            (
+                RoverErrorCode::E066,
+                include_str!("./codes/E066.md").to_string(),
+            ),
+            (
+                RoverErrorCode::E067,
+                include_str!("./codes/E067.md").to_string(),
+            ),
+            (
+                RoverErrorCode::E069,
+                include_str!("./codes/E069.md").to_string(),
             ),
         ];
         contents.into_iter().collect()
