@@ -49,13 +49,13 @@ This specification defines how Rover consumes an Apollo OAuth access token owned
 - **FR23:** Apart from the single resend in FR21, external authentication must not add retries to an operation that has none. An operation that already retries transient failures must use Rover's shared HTTP retry rules with an external source, which may retry some transport failures that the same operation would not retry with a stored credential. Each eligible retry must reread the source. A source failure must not itself trigger an automatic retry. The resend counts as an attempt of the same operation wherever Rover counts attempts, such as the retry count in its request trace headers.
 - **FR24:** An authenticated permission denial must retain permission-denied behavior. It must not trigger token refresh, credential fallback, or an authentication retry.
 - **FR25:** This feature must not introduce a new command recovery policy. Where a long-running command already permits later independent operations after an error, each later operation must read the source anew and may use a replacement supplied after the error.
-- **FR26:** In JSON output, each of the following must have its own stable `error.code`, so that a calling application can tell them apart without parsing messages: a source failure, a credential rejection, conflicting authentication inputs, and a permission denial. The kinds of source failure (the location is empty, the source is missing, unreadable, or larger than FR34 allows, has contents that do not satisfy FR12, or is refused by another token file check) must also have distinct codes.
+- **FR26:** In JSON output, each of the following must have its own stable `error.code`, so that a calling application can tell them apart without parsing messages: a source failure, a credential rejection, conflicting authentication inputs, and a permission denial. All kinds of source failure (the location is empty, the source is missing, unreadable, or larger than FR34 allows, has contents that do not satisfy FR12, or is refused by another token file check) share the source-failure code. A calling application needs only that code: it fixes the file it publishes whatever the kind. The diagnostic names the kind for a person reading it, as FR17 and FR37 require, and a calling application must not parse it.
 
 ### 2.4 Identity, privacy, and profile management
 
 - **FR27:** `rover auth whoami` and `rover config whoami` must report the external token source as the active credential origin, naming which of `--access-token-file` or `APOLLO_ACCESS_TOKEN_FILE` supplied it, authenticate their Platform API identity lookup with the current external token, and work without a stored profile credential. They must not infer or claim the OAuth grant type that produced an external token, or require an OAuth userinfo request.
 - **FR28:** The identity of a request is whatever the token supplied for that attempt represents. Rover must not pin, record, or compare the identity across attempts, and must not treat a replacement token for a different account as an error. Two identity lookups in one process, or operations in a long-running command such as `rover dev`, may therefore resolve to different accounts if the integrating application replaces the token between them.
-- **FR29:** Identity output must redact the token by default. Existing deliberate credential-unmasking options may expose it only when explicitly requested. Logs and errors, including debug output, must not reveal token contents. Telemetry must contain neither token contents nor the token-source location, including the value given to `--access-token-file` among a command's recorded arguments. Output shown to the user, including diagnostics, may include the resolved token-source location.
+- **FR29:** Identity output must redact the token by default. Existing deliberate credential-unmasking options may expose it only when explicitly requested. Rover's logs and errors, including debug output from Rover and the libraries it uses, must not reveal the token Rover read or sent. Content a Platform API response returns is reported as received. Telemetry must contain neither token contents nor the token-source location, including the value given to `--access-token-file` among a command's recorded arguments. Output shown to the user, including diagnostics, may include the resolved token-source location.
 - **FR30:** `rover auth login` and `rover auth logout` must retain their selected-profile behavior independently of the external source. They must not read the external source, reject conflicting external-authentication inputs, change the source, or revoke its token merely because `--access-token-file` or `APOLLO_ACCESS_TOKEN_FILE` is present.
 - **FR31:** Identity output and errors must use Rover's existing text and JSON output conventions. JSON output must retain the standard `json_version`, `data`, and `error` envelope.
 
@@ -168,7 +168,7 @@ This specification defines how Rover consumes an Apollo OAuth access token owned
 
 ### Error codes
 
-**Given** JSON output, **when** a source failure, a credential rejection, conflicting authentication inputs, and a permission denial each occur, **then** each reports a different stable `error.code`, and the kinds of source failure report different codes from one another.
+**Given** JSON output, **when** a source failure, a credential rejection, conflicting authentication inputs, and a permission denial each occur, **then** each reports a different stable `error.code`. Every kind of source failure reports the same source-failure code, and its message names the kind for a person reading it.
 
 ### Token file checks
 
@@ -198,7 +198,7 @@ This specification defines how Rover consumes an Apollo OAuth access token owned
 
 **Given** external authentication, **when** Rover makes Platform API requests and requests to unrelated destinations, **then** only Platform API requests carry the external token.
 
-**Given** successful and failing source reads, malformed contents, and rejected tokens, **when** output, debug logs, and telemetry are inspected, **then** none exposes token contents except explicitly requested identity unmasking, and telemetry does not include the token-source location, including the value of `--access-token-file`.
+**Given** successful and failing source reads, malformed contents, and rejected tokens, **when** output, debug logs, and telemetry are inspected, **then** none exposes the token Rover read or sent except explicitly requested identity unmasking, and telemetry does not include the token-source location, including the value of `--access-token-file`.
 
 ### Local and profile-management commands
 

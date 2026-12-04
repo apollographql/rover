@@ -55,7 +55,7 @@ Rover checks several of these conditions, as a second line of defense, and fails
 
 When Rover is asked for JSON output, each of these has its own stable `error.code`, so the application can tell them apart without parsing messages:
 
-- a source failure, with distinct codes for an empty location, a missing or unreadable file, an oversize file, invalid contents, and a file refused by another check
+- a source failure, such as an empty location, a missing or unreadable file, an oversize file, invalid contents, or a file refused by another check. These share one code. The message names which check failed, for a person to read; don't parse it, because every kind calls for the same response
 - a credential rejection
 - conflicting authentication inputs
 - a permission denial
