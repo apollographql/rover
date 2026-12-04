@@ -64,6 +64,22 @@ impl UserAuthenticated {
         client_config: &StudioClientConfig,
         profile: &ProfileOpt,
     ) -> RoverResult<Welcome> {
+        if client_config.has_external_authentication() {
+            let client = client_config.get_authenticated_client(profile)?;
+            let identity = who_am_i::run(&client).await?;
+            return if matches!(identity.key_actor_type, who_am_i::Actor::USER) {
+                Ok(Welcome::new())
+            } else {
+                // Rover decides this locally from the identity, so say why rather than leave the
+                // permission error to imply that the Platform API refused the request.
+                Err(RoverError::new(
+                    rover_auth::external_auth::ExternalAuthError::PermissionDenied,
+                )
+                .with_suggestion(RoverErrorSuggestion::Adhoc(
+                    "`rover init` needs a user's token, and the application-supplied token belongs to a graph or service account. Supply a user's token instead.".to_string(),
+                )))
+            };
+        }
         match client_config.get_authenticated_client(profile) {
             Ok(_) => {
                 let is_user_api_key = self.check_is_user_api_key(client_config, profile)?;
