@@ -8,6 +8,7 @@ use futures::{
 };
 use houston::{Config, Profile};
 use rover_client::RoverClientError;
+use rover_print::print::{Print, PrintExt};
 use rover_std::{RoverStdError, debugln, errln, infoln, warnln};
 use rover_studio::types::GraphRef;
 use timber::Level;
@@ -169,6 +170,7 @@ impl RunRouter<state::Run> {
         supergraph_output: Option<Utf8PathBuf>,
         license: Option<Utf8PathBuf>,
         graph_ref_setting: Option<String>,
+        stderr: &impl Print,
     ) -> Result<RunRouter<state::Watch>, RunRouterBinaryError>
     where
         Spawn: Service<ExecCommandConfig, Response = Child> + Send + Clone + 'static,
@@ -225,16 +227,22 @@ impl RunRouter<state::Run> {
         let AuthEnv {
             env,
             credential_warning_emitted,
-        } = self.auth_env(
-            profile,
-            home_override,
-            api_key_override,
-            graph_ref_setting.clone(),
-        );
+        } = if studio_client_config.has_external_authentication() {
+            self.external_auth_env(api_key_override, graph_ref_setting.clone())
+        } else {
+            self.auth_env(
+                profile,
+                home_override,
+                api_key_override,
+                graph_ref_setting.clone(),
+            )
+        };
         self.notify_if_credential_free(
             graph_ref_setting.is_some(),
             &license,
             credential_warning_emitted,
+            studio_client_config.has_external_authentication() && !env.contains_key("APOLLO_KEY"),
+            stderr,
         );
 
         let listen_address = *self.state.config.address();
@@ -272,20 +280,25 @@ impl RunRouter<state::Run> {
         })
     }
 
-    /// Per Rover-428 spec FR8/FR9: prints only when there are truly no usable credentials (an API key and a
-    /// graph ref) from any source, no offline license, and no other credential-related warning has
-    /// already covered the same gap.
+    /// Reports a credential-free router unless an offline license or an earlier warning
+    /// already accounts for it. External authentication cannot supply the router's key.
     fn notify_if_credential_free(
         &self,
         graph_ref_from_setting: bool,
         license: &Option<Utf8PathBuf>,
         already_warned: bool,
+        external_without_key: bool,
+        stderr: &impl Print,
     ) {
-        if license.is_none()
-            && !self.has_usable_graph_ref(graph_ref_from_setting)
-            && !already_warned
-        {
-            infoln!(
+        if license.is_some() || already_warned {
+            return;
+        }
+        if external_without_key {
+            stderr.infoln(
+                "Running without GraphOS credentials. The access token file authenticates Rover, not the router. GraphOS Router Enterprise features and @connect are disabled. Set APOLLO_KEY to a graph API key, or pass --license, to enable them."
+            );
+        } else if !self.has_usable_graph_ref(graph_ref_from_setting) {
+            stderr.infoln(
                 "Running without GraphOS credentials. GraphOS Router Enterprise features and @connect are disabled. Pass --graph-ref, set APOLLO_KEY/APOLLO_GRAPH_REF, or pass --license to enable them."
             );
         }
@@ -299,6 +312,35 @@ impl RunRouter<state::Run> {
     /// value needs `auth_env` to insert it explicitly (see below).
     const fn has_usable_graph_ref(&self, graph_ref_from_setting: bool) -> bool {
         self.state.remote_config.is_some() || graph_ref_from_setting
+    }
+
+    fn external_auth_env(
+        &self,
+        api_key_override: Option<String>,
+        graph_ref_setting: Option<String>,
+    ) -> AuthEnv {
+        let mut env = HashMap::from_iter([("APOLLO_ROVER".to_string(), "true".to_string())]);
+        // A resolved remote config already holds the router's key; otherwise use the override.
+        let key = match &self.state.remote_config {
+            Some(config) => config.api_key().clone(),
+            None => api_key_override.filter(|key| !key.is_empty()),
+        };
+        if let Some(key) = key {
+            env.insert("APOLLO_KEY".to_string(), key);
+        }
+        if let Some(graph_ref) = self
+            .state
+            .remote_config
+            .as_ref()
+            .map(|config| config.graph_ref().to_string())
+            .or(graph_ref_setting)
+        {
+            env.insert("APOLLO_GRAPH_REF".to_string(), graph_ref);
+        }
+        AuthEnv {
+            env,
+            credential_warning_emitted: false,
+        }
     }
 
     fn auth_env(
@@ -695,5 +737,73 @@ mod tests {
         let auth_env = run_router.auth_env(crate::options::ProfileOpt::default(), None, None, None);
 
         assert_eq!(auth_env.env.get("APOLLO_GRAPH_REF"), None);
+    }
+
+    #[rstest::rstest]
+    #[case::no_key(None)]
+    #[case::empty_key(Some(""))]
+    #[case::router_key(Some("router-only-key"))]
+    #[tokio::test]
+    async fn external_auth_router_environment_uses_only_the_explicit_environment_key(
+        #[case] key: Option<&str>,
+    ) {
+        use std::collections::HashMap;
+
+        use speculoos::prelude::*;
+
+        let run_router = test_run_router().await;
+        let auth_env = run_router
+            .external_auth_env(key.map(str::to_string), Some("example@current".to_string()));
+        let mut expected = HashMap::from([
+            ("APOLLO_ROVER".to_string(), "true".to_string()),
+            (
+                "APOLLO_GRAPH_REF".to_string(),
+                "example@current".to_string(),
+            ),
+        ]);
+        if let Some(key) = key.filter(|key| !key.is_empty()) {
+            expected.insert("APOLLO_KEY".to_string(), key.to_string());
+        }
+
+        assert_that!(auth_env.env).is_equal_to(expected);
+        assert_that!(auth_env.credential_warning_emitted).is_false();
+    }
+
+    const EXTERNAL_NOTICE: &str = "Running without GraphOS credentials. The access token file authenticates Rover, not the router. GraphOS Router Enterprise features and @connect are disabled. Set APOLLO_KEY to a graph API key, or pass --license, to enable them.";
+    const STORED_NOTICE: &str = "Running without GraphOS credentials. GraphOS Router Enterprise features and @connect are disabled. Pass --graph-ref, set APOLLO_KEY/APOLLO_GRAPH_REF, or pass --license to enable them.";
+
+    #[rstest::rstest]
+    #[case::graph_ref_without_key(true, None, false, true, Some(EXTERNAL_NOTICE))]
+    #[case::no_graph_ref_or_key(false, None, false, true, Some(EXTERNAL_NOTICE))]
+    #[case::no_graph_ref_with_key_or_stored_mode(false, None, false, false, Some(STORED_NOTICE))]
+    #[case::offline_license(true, Some("router-license"), false, true, None)]
+    #[case::earlier_warning(true, None, true, true, None)]
+    #[case::router_key_and_graph_ref(true, None, false, false, None)]
+    #[tokio::test]
+    async fn external_auth_reports_credential_free_without_a_router_key(
+        #[case] graph_ref: bool,
+        #[case] license: Option<&str>,
+        #[case] already_warned: bool,
+        #[case] without_key: bool,
+        #[case] expected_notice: Option<&str>,
+    ) {
+        use speculoos::prelude::*;
+
+        let run_router = test_run_router().await;
+        let capture = rover_print::print::testing::TerminalCapture::new(false);
+
+        run_router.notify_if_credential_free(
+            graph_ref,
+            &license.map(Utf8PathBuf::from),
+            already_warned,
+            without_key,
+            &capture,
+        );
+
+        let expected: Vec<String> = expected_notice
+            .map(|notice| format!("==> {notice}"))
+            .into_iter()
+            .collect();
+        assert_that!(capture.lines()).is_equal_to(expected);
     }
 }
