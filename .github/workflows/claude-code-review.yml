@@ -30,29 +30,52 @@ jobs:
         with:
           fetch-depth: 1
 
-      # Remember the review comments Claude left on earlier runs, before this
-      # run adds a new one, so only those get hidden afterwards. The review
-      # command posts a pull request review whose body starts with its
-      # heading, with each finding as an inline comment on that review. The
-      # `@claude` mention workflow posts as the same bot, so take only the
-      # inline comments that belong to such a review, to leave answers to
-      # people's questions alone. GitHub can't hide a review's own body, so
-      # the earlier summary stays visible above the new one.
-      - name: Snapshot previous Claude review comments
+      # Remember what Claude's earlier reviews left, before this run adds a
+      # new review, so only those get cleaned up afterwards. The review
+      # command posts its findings as inline comments on a review with an
+      # empty body, and its summary as a separate conversation comment
+      # starting with its heading. Take the unresolved review threads Claude
+      # started and those summary comments. The `@claude` mention workflow
+      # posts as the same bot, but it answers in threads people started or
+      # in comments without that heading, so its answers are left alone.
+      - name: Snapshot previous Claude review threads and summaries
         env:
           GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          REPO: ${{ github.event.repository.name }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/reviews" \
-            --jq '.[] | select(.user.login == "claude[bot]" and (.body | startswith("## Code review"))) | .id' \
-            > "$RUNNER_TEMP/previous-claude-reviews.txt"
-          gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/comments" \
-            --jq '.[] | [.pull_request_review_id, .node_id] | @tsv' \
-            | awk -F'\t' 'NR == FNR { reviews[$1]; next } $1 in reviews { print $2 }' \
-                "$RUNNER_TEMP/previous-claude-reviews.txt" - \
-            > "$RUNNER_TEMP/previous-claude-comments.txt"
-          echo "Found $(wc -l < "$RUNNER_TEMP/previous-claude-reviews.txt") earlier Claude reviews with $(wc -l < "$RUNNER_TEMP/previous-claude-comments.txt") inline comments"
+          gh api graphql --paginate -F owner="$OWNER" -F repo="$REPO" -F number="$PR_NUMBER" -f query='
+            query($owner: String!, $repo: String!, $number: Int!, $endCursor: String) {
+              repository(owner: $owner, name: $repo) {
+                pullRequest(number: $number) {
+                  reviewThreads(first: 100, after: $endCursor) {
+                    pageInfo { hasNextPage endCursor }
+                    nodes { id isResolved comments(first: 1) { nodes { author { login } } } }
+                  }
+                }
+              }
+            }' \
+            --jq '.data.repository.pullRequest.reviewThreads.nodes[]
+                  | select((.isResolved | not) and .comments.nodes[0].author.login == "claude")
+                  | .id' \
+            > "$RUNNER_TEMP/previous-claude-threads.txt"
+          gh api graphql --paginate -F owner="$OWNER" -F repo="$REPO" -F number="$PR_NUMBER" -f query='
+            query($owner: String!, $repo: String!, $number: Int!, $endCursor: String) {
+              repository(owner: $owner, name: $repo) {
+                pullRequest(number: $number) {
+                  comments(first: 100, after: $endCursor) {
+                    pageInfo { hasNextPage endCursor }
+                    nodes { id isMinimized body author { login } }
+                  }
+                }
+              }
+            }' \
+            --jq '.data.repository.pullRequest.comments.nodes[]
+                  | select(.author.login == "claude" and (.isMinimized | not) and (.body | startswith("## Code review")))
+                  | .id' \
+            > "$RUNNER_TEMP/previous-claude-summaries.txt"
+          echo "Found $(wc -l < "$RUNNER_TEMP/previous-claude-threads.txt") unresolved Claude review threads and $(wc -l < "$RUNNER_TEMP/previous-claude-summaries.txt") earlier review summaries"
 
       - name: Run Claude Code Review
         id: claude-review
@@ -69,27 +92,34 @@ jobs:
           plugins: 'code-review@claude-code-plugins'
           # The review command stops on a pull request Claude has already
           # reviewed, but each push here is a request to review the new head.
-          # The step after this hides the earlier review's comments.
+          # The step after this resolves the earlier review's threads.
           prompt: |
             /code-review:code-review ${{ github.repository }}/pull/${{ github.event.pull_request.number }} --comment
 
-            Review the current head even if Claude has already reviewed an earlier commit of this pull request: this run follows new commits, and the earlier review's comments are hidden as outdated once this one posts.
+            Review the current head even if Claude has already reviewed an earlier commit of this pull request: this run follows new commits, and the earlier review's threads are resolved once this one posts.
           show_full_output: true
           additional_permissions: |
             actions: read
 
       # Only after the new review has posted, so a failed run leaves the last
-      # good review visible. A failure to hide one comment shouldn't fail the
-      # job, since the review itself already succeeded.
-      - name: Hide previous Claude review comments as outdated
+      # good review visible. A failure on one thread or comment shouldn't fail
+      # the job, since the review itself already succeeded.
+      - name: Resolve previous Claude review threads and hide old summaries
         if: success()
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          while read -r node_id; do
-            [ -n "$node_id" ] || continue
+          while read -r thread_id; do
+            [ -n "$thread_id" ] || continue
+            gh api graphql \
+              -f query='mutation($id: ID!) { resolveReviewThread(input: {threadId: $id}) { thread { isResolved } } }' \
+              -f id="$thread_id" >/dev/null \
+              || echo "::warning::Could not resolve review thread $thread_id"
+          done < "$RUNNER_TEMP/previous-claude-threads.txt"
+          while read -r comment_id; do
+            [ -n "$comment_id" ] || continue
             gh api graphql \
               -f query='mutation($id: ID!) { minimizeComment(input: {subjectId: $id, classifier: OUTDATED}) { minimizedComment { isMinimized } } }' \
-              -f id="$node_id" >/dev/null \
-              || echo "::warning::Could not hide comment $node_id"
-          done < "$RUNNER_TEMP/previous-claude-comments.txt"
+              -f id="$comment_id" >/dev/null \
+              || echo "::warning::Could not hide comment $comment_id"
+          done < "$RUNNER_TEMP/previous-claude-summaries.txt"
