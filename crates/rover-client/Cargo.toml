@@ -41,7 +41,9 @@ reqwest = { workspace = true, features = [
     "rustls",
     "socks",
 ] }
+parking_lot = { workspace = true }
 rover-graphql = { workspace = true }
+rover-auth = { workspace = true }
 rover-http = { workspace = true }
 rover-std = { workspace = true }
 rover-studio = { workspace = true }
@@ -73,7 +75,10 @@ indoc = { workspace = true }
 mockall = { workspace = true }
 httpmock = { workspace = true }
 pretty_assertions = { workspace = true }
+tempfile = { workspace = true }
 rstest = { workspace = true }
+rover-auth = { workspace = true, features = ["testing"] }
+rover-http = { workspace = true, features = ["test"] }
 rover-tower = { workspace = true, features = ["test"] }
 speculoos = { workspace = true }
 strip-ansi-escapes = { workspace = true }
