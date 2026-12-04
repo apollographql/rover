@@ -59,14 +59,15 @@ fn add_grant_type_row(table: &mut comfy_table::Table, grant_type: Option<GrantTy
 
 #[derive(Debug)]
 pub(super) struct AuthWhoAmIOutput {
-    pub(super) email: String,
+    /// `None` only for an application-supplied token whose user has no email address.
+    pub(super) email: Option<String>,
     pub(super) name: String,
     pub(super) user_id: String,
     pub(super) origin: String,
     pub(super) access_token: String,
-    /// `None` renders no `Grant Type` row and JSON `grant_type: null` - this branch (an OAuth
-    /// login verified live against the IdP) always has a grant type once `whoami` looks it up,
-    /// so `None` only occurs for a stored login from before grant type was recorded ("unknown").
+    /// `None` renders no `Grant Type` row and JSON `grant_type: null`. A stored OAuth login
+    /// always has a grant type once `whoami` looks it up, so `None` occurs only for an
+    /// application-supplied token, whose grant Rover must not claim.
     pub(super) grant_type: Option<GrantTypeReport>,
 }
 
@@ -75,7 +76,9 @@ impl CliOutput for AuthWhoAmIOutput {
         let mut table = table::get_table();
 
         table.add_row(vec![&Style::WhoAmIKey.paint("Name"), &self.name]);
-        table.add_row(vec![&Style::WhoAmIKey.paint("Email"), &self.email]);
+        if let Some(email) = &self.email {
+            table.add_row(vec![&Style::WhoAmIKey.paint("Email"), email]);
+        }
         table.add_row(vec![&Style::WhoAmIKey.paint("User ID"), &self.user_id]);
         table.add_row(vec![&Style::WhoAmIKey.paint("Origin"), &self.origin]);
         add_grant_type_row(&mut table, self.grant_type);
@@ -209,7 +212,7 @@ mod tests {
     #[fixture]
     fn output() -> AuthWhoAmIOutput {
         AuthWhoAmIOutput {
-            email: "grace@apollographql.com".to_string(),
+            email: Some("grace@apollographql.com".to_string()),
             name: "Grace Hopper".to_string(),
             user_id: "user-123".to_string(),
             origin: "--profile default (OAuth)".to_string(),

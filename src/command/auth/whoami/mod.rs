@@ -13,10 +13,10 @@ use rover_http::{ReqwestService, retry::retry_with_attempt_timeout};
 use tower::ServiceBuilder;
 
 use self::output::{AuthWhoAmILegacyOutput, AuthWhoAmIOutput, GrantTypeReport};
-use super::OauthConfig;
+use super::{OauthConfig, OauthConfigSource};
 use crate::{
     RoverError, RoverOutput, RoverResult,
-    command::config::whoami::LegacyWhoami,
+    command::{config::whoami::LegacyWhoami, external_identity::ExternalIdentityOutput},
     options::{ProfileOpt, SettingName},
     utils::client::StudioClientConfig,
 };
@@ -50,12 +50,29 @@ impl WhoAmI {
         vec![SettingName::OauthWhoamiUrl]
     }
 
-    pub async fn run(
+    pub(crate) async fn run(
         &self,
         client_config: StudioClientConfig,
-        oauth_config: OauthConfig,
+        oauth: &impl OauthConfigSource,
         profile: &ProfileOpt,
     ) -> RoverResult<RoverOutput> {
+        if client_config.has_external_authentication() {
+            // An application-supplied token is an OAuth access token, so it's reported in the
+            // same shape as an OAuth login.
+            let identity =
+                ExternalIdentityOutput::fetch(&client_config, profile, self.insecure_unmask_key)
+                    .await?
+                    .into_oauth_identity()?;
+            return Ok(RoverOutput::CliOutput(Box::new(AuthWhoAmIOutput {
+                email: identity.email,
+                name: identity.name,
+                user_id: identity.user_id,
+                origin: identity.origin,
+                access_token: identity.access_token,
+                grant_type: None,
+            })));
+        }
+        let oauth_config = oauth.oauth_config(&self.oauth_settings_used())?;
         let credential =
             Profile::new(&profile.profile_name, &client_config.config).get_credential()?;
 
@@ -133,7 +150,7 @@ impl WhoAmI {
             .map_or(GrantTypeReport::Unknown, GrantTypeReport::from);
 
         Ok(RoverOutput::CliOutput(Box::new(AuthWhoAmIOutput {
-            email: response.email,
+            email: Some(response.email),
             name: response.name,
             user_id: response.sub,
             origin: oauth_origin(profile_name),

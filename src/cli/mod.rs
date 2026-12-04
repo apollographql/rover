@@ -502,7 +502,7 @@ impl Rover {
                 command
                     .run(
                         self.get_client_config().await?,
-                        self.get_oauth_config(&command.oauth_settings_used())?,
+                        self,
                         &profile_opt,
                         &self.output_opts,
                     )
@@ -1882,6 +1882,12 @@ impl Rover {
                 .expect("Could not overwrite the existing environment variable store");
         };
         Ok(())
+    }
+}
+
+impl command::auth::OauthConfigSource for Rover {
+    fn oauth_config(&self, used: &[SettingName]) -> RoverResult<command::auth::OauthConfig> {
+        self.get_oauth_config(used)
     }
 }
 
