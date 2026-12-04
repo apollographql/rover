@@ -12,17 +12,18 @@ use rover_print::{print::Print, style::StyledText};
 
 use crate::{
     RoverError, RoverOutput, RoverResult,
+    command::external_identity::ExternalIdentityOutput,
     options::ProfileOpt,
     utils::{client::StudioClientConfig, env::RoverEnvKey},
 };
 
 #[derive(Debug, Parser)]
 pub struct WhoAmI {
-    /// Unmask the API key that will be sent to Apollo Studio
+    /// Unmask the credential that will be sent to authenticate this request
     ///
     /// You should think very carefully before using this flag.
     ///
-    /// If you are sharing your screen your API key could be compromised
+    /// If you are sharing your screen your credential could be compromised
     #[arg(long)]
     insecure_unmask_key: bool,
 }
@@ -37,6 +38,13 @@ impl WhoAmI {
         stderr.print(&StyledText::plain(
             "note: `rover config whoami` is being replaced by `rover auth whoami` - consider switching over.",
         ));
+
+        if client_config.has_external_authentication() {
+            return Ok(RoverOutput::CliOutput(Box::new(
+                ExternalIdentityOutput::fetch(&client_config, profile, self.insecure_unmask_key)
+                    .await?,
+            )));
+        }
 
         let identity = LegacyWhoami {
             profile: profile.clone(),
@@ -103,7 +111,7 @@ impl LegacyWhoami {
             e => e.into(),
         })?;
 
-        if !self.is_valid_actor_type(&identity) {
+        if !identity.is_reportable() {
             return Err(RoverError::from(anyhow!(
                 "The key provided is invalid. Rover only accepts personal and graph API keys"
             )));
@@ -123,19 +131,12 @@ impl LegacyWhoami {
 
         Ok(LegacyIdentity {
             api_key: self.get_maybe_masked_api_key(&credential),
-            graph_id: self.get_graph_id(&identity),
-            graph_title: self.get_graph_title(&identity),
+            graph_id: identity.graph_id().map(str::to_owned),
+            graph_title: identity.graph_title().map(str::to_owned),
             key_type: identity.key_actor_type.to_string(),
             origin: self.get_origin(&client),
-            user_id: self.get_user_id(&identity),
+            user_id: identity.user_id().map(str::to_owned),
         })
-    }
-
-    const fn is_valid_actor_type(&self, identity: &RegistryIdentity) -> bool {
-        matches!(
-            identity.key_actor_type,
-            Actor::USER | Actor::GRAPH | Actor::SERVICE_ACCOUNT
-        )
     }
 
     fn get_origin(&self, client: &StudioClient) -> String {
@@ -168,31 +169,49 @@ impl LegacyWhoami {
             mask_key(&credential.api_key)
         }
     }
+}
 
-    fn get_graph_title(&self, identity: &RegistryIdentity) -> Option<String> {
-        match identity.key_actor_type {
-            Actor::GRAPH => identity.graph_title.clone(),
-            _ => None,
-        }
+/// How `whoami` reports a registry identity, shared by the stored-credential and
+/// application-supplied outputs so their fields stay identical.
+pub(crate) trait IdentityFields {
+    /// Whether `whoami` can report this actor: a user, graph, or service account.
+    fn is_reportable(&self) -> bool;
+    /// The graph's ID, for a graph identity.
+    fn graph_id(&self) -> Option<&str>;
+    /// The graph's title, for a graph identity that has one.
+    fn graph_title(&self) -> Option<&str>;
+    /// The user or service account's ID.
+    fn user_id(&self) -> Option<&str>;
+}
+
+impl IdentityFields for RegistryIdentity {
+    fn is_reportable(&self) -> bool {
+        matches!(
+            self.key_actor_type,
+            Actor::USER | Actor::GRAPH | Actor::SERVICE_ACCOUNT
+        )
     }
 
-    fn get_graph_id(&self, identity: &RegistryIdentity) -> Option<String> {
-        match identity.key_actor_type {
-            Actor::GRAPH => Some(identity.id.clone()),
-            _ => None,
-        }
+    fn graph_id(&self) -> Option<&str> {
+        matches!(self.key_actor_type, Actor::GRAPH).then_some(self.id.as_str())
     }
 
-    fn get_user_id(&self, identity: &RegistryIdentity) -> Option<String> {
-        match identity.key_actor_type {
-            Actor::USER | Actor::SERVICE_ACCOUNT => Some(identity.id.clone()),
-            _ => None,
-        }
+    fn graph_title(&self) -> Option<&str> {
+        matches!(self.key_actor_type, Actor::GRAPH)
+            .then_some(self.graph_title.as_deref())
+            .flatten()
+    }
+
+    fn user_id(&self) -> Option<&str> {
+        matches!(self.key_actor_type, Actor::USER | Actor::SERVICE_ACCOUNT)
+            .then_some(self.id.as_str())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use speculoos::prelude::*;
+
     use super::*;
     use crate::options::ProfileSelection;
 
@@ -211,6 +230,8 @@ mod tests {
             id: "123".to_string(),
             key_actor_type: actor_type,
             graph_title: Some("graph_title".to_string()),
+            name: None,
+            email: None,
             credential_origin: CredentialOrigin::EnvVar.into(),
         }
     }
@@ -262,16 +283,15 @@ mod tests {
 
     #[test]
     fn it_can_validate_actor_type() {
-        let legacy_whoami = get_legacy_whoami(false);
         let user_identity = get_identity(Actor::USER);
         let graph_identity = get_identity(Actor::GRAPH);
         let service_account_identity = get_identity(Actor::SERVICE_ACCOUNT);
         let other_identity = get_identity(Actor::OTHER);
 
-        assert!(legacy_whoami.is_valid_actor_type(&user_identity));
-        assert!(legacy_whoami.is_valid_actor_type(&graph_identity));
-        assert!(legacy_whoami.is_valid_actor_type(&service_account_identity));
-        assert!(!legacy_whoami.is_valid_actor_type(&other_identity));
+        assert_that!(user_identity.is_reportable()).is_true();
+        assert_that!(graph_identity.is_reportable()).is_true();
+        assert_that!(service_account_identity.is_reportable()).is_true();
+        assert_that!(other_identity.is_reportable()).is_false();
     }
 
     #[test]
@@ -294,53 +314,44 @@ mod tests {
 
     #[test]
     fn it_can_get_graph_title() {
-        let legacy_whoami = get_legacy_whoami(false);
         let user_identity = get_identity(Actor::USER);
         let graph_identity = get_identity(Actor::GRAPH);
         let other_identity = get_identity(Actor::OTHER);
 
-        assert_eq!(legacy_whoami.get_graph_title(&user_identity), None);
-        assert_eq!(legacy_whoami.get_graph_title(&other_identity), None);
-
-        assert_eq!(
-            legacy_whoami.get_graph_title(&graph_identity),
-            graph_identity.graph_title
-        );
+        assert_that!(user_identity.graph_title()).is_none();
+        assert_that!(other_identity.graph_title()).is_none();
+        assert_that!(graph_identity.graph_title())
+            .is_some()
+            .is_equal_to("graph_title");
     }
 
     #[test]
     fn it_can_get_graph_id() {
-        let legacy_whoami = get_legacy_whoami(false);
         let user_identity = get_identity(Actor::USER);
         let graph_identity = get_identity(Actor::GRAPH);
         let other_identity = get_identity(Actor::OTHER);
 
-        assert_eq!(legacy_whoami.get_graph_id(&user_identity), None);
-        assert_eq!(legacy_whoami.get_graph_id(&other_identity), None);
-
-        assert_eq!(
-            legacy_whoami.get_graph_id(&graph_identity),
-            Some(graph_identity.id)
-        );
+        assert_that!(user_identity.graph_id()).is_none();
+        assert_that!(other_identity.graph_id()).is_none();
+        assert_that!(graph_identity.graph_id())
+            .is_some()
+            .is_equal_to("123");
     }
 
     #[test]
     fn it_can_get_user_id() {
-        let legacy_whoami = get_legacy_whoami(false);
         let user_identity = get_identity(Actor::USER);
         let graph_identity = get_identity(Actor::GRAPH);
         let service_account_identity = get_identity(Actor::SERVICE_ACCOUNT);
         let other_identity = get_identity(Actor::OTHER);
 
-        assert_eq!(
-            legacy_whoami.get_user_id(&user_identity),
-            Some(user_identity.id)
-        );
-        assert_eq!(legacy_whoami.get_user_id(&graph_identity), None);
-        assert_eq!(
-            legacy_whoami.get_user_id(&service_account_identity),
-            Some(service_account_identity.id)
-        );
-        assert_eq!(legacy_whoami.get_user_id(&other_identity), None);
+        assert_that!(user_identity.user_id())
+            .is_some()
+            .is_equal_to("123");
+        assert_that!(graph_identity.user_id()).is_none();
+        assert_that!(service_account_identity.user_id())
+            .is_some()
+            .is_equal_to("123");
+        assert_that!(other_identity.user_id()).is_none();
     }
 }

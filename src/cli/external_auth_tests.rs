@@ -315,6 +315,47 @@ async fn external_auth_is_not_added_to_unrelated_http_services(
     unrelated.assert_calls(1);
 }
 
+#[rstest]
+#[tokio::test]
+async fn external_identity_lookups_in_one_process_can_resolve_different_accounts(
+    external_context: ExternalContext,
+) {
+    use crate::options::JsonOutput;
+
+    let server = MockServer::start_async().await;
+    let first = server.mock(|when, then| {
+        when.header("authorization", "Bearer account-a-token");
+        then.status(200)
+            .json_body(serde_json::json!({"data": {"me": {
+                "__typename": "User", "name": "Account A", "email": "a@example.com", "id": "account-a", "asActor": {"type": "USER"},
+            }}}));
+    });
+    let second = server.mock(|when, then| {
+        when.header("authorization", "Bearer account-b-token");
+        then.status(200)
+            .json_body(serde_json::json!({"data": {"me": {
+                "__typename": "User", "name": "Account B", "email": "b@example.com", "id": "account-b", "asActor": {"type": "USER"},
+            }}}));
+    });
+    let rover = external_context.rover(&[
+        "--access-token-file",
+        external_context.token.to_str().unwrap(),
+        "--registry-url",
+        &server.url("/graphql"),
+        "auth",
+        "whoami",
+    ]);
+
+    external_context.publish(b"account-a-token");
+    let a = rover.execute_command().await.unwrap();
+    external_context.publish(b"account-b-token");
+    let b = rover.execute_command().await.unwrap();
+
+    insta::assert_json_snapshot!(vec![JsonOutput::from(&a), JsonOutput::from(&b)]);
+    first.assert_calls(1);
+    second.assert_calls(1);
+}
+
 #[cfg(feature = "composition-js")]
 #[rstest]
 #[case::user("USER", None)]
