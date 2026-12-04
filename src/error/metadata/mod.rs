@@ -9,7 +9,7 @@ pub use suggestion::RoverErrorSuggestion;
 use crate::{
     options::{JsonVersion, ProjectSettingsError, SettingValueError},
     plugin,
-    utils::env::RoverEnvKey,
+    utils::{env::RoverEnvKey, external_auth::ExternalAuthenticationError},
 };
 
 mod code;
@@ -42,8 +42,14 @@ impl From<&mut anyhow::Error> for RoverErrorMetadata {
         // External authentication is checked first so its code survives any wrapping. Neither a
         // plugin failure nor a Federation 1 error can carry one, so the order between them and
         // this check doesn't change any code.
-        let external_code =
-            crate::utils::external_auth::external_auth_failure(error).map(RoverErrorCode::from);
+        let external_code = crate::utils::external_auth::external_auth_failure(error)
+            .map(RoverErrorCode::from)
+            .or_else(|| {
+                error
+                    .downcast_ref::<ExternalAuthenticationError>()
+                    .filter(|error| matches!(error, ExternalAuthenticationError::Conflict { .. }))
+                    .map(|_| RoverErrorCode::E068)
+            });
         if let Some(code) = external_code {
             return RoverErrorMetadata {
                 code: Some(code),

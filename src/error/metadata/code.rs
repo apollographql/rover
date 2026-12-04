@@ -78,6 +78,7 @@ pub enum RoverErrorCode {
     E065,
     E066,
     E067,
+    E068,
     E069,
 }
 
@@ -153,6 +154,7 @@ impl RoverErrorCode {
             | RoverErrorCode::E064
             | RoverErrorCode::E066
             | RoverErrorCode::E067
+            | RoverErrorCode::E068
             | RoverErrorCode::E069 => Outcome::UserError,
             RoverErrorCode::E004
             | RoverErrorCode::E028
@@ -449,6 +451,10 @@ impl RoverErrorCode {
             (
                 RoverErrorCode::E067,
                 include_str!("./codes/E067.md").to_string(),
+            ),
+            (
+                RoverErrorCode::E068,
+                include_str!("./codes/E068.md").to_string(),
             ),
             (
                 RoverErrorCode::E069,
