@@ -1366,7 +1366,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b96a46ad395a5e00676eddaca4a45ed78b29c08be5a878d35e4b071c625637dd"
 dependencies = [
  "ansi-str",
- "console 0.16.6",
+ "console 0.16.7",
  "crossterm",
  "unicode-segmentation",
  "unicode-width 0.2.3",
@@ -1434,14 +1434,14 @@ dependencies = [
 
 [[package]]
 name = "console"
-version = "0.16.6"
+version = "0.16.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e96a4956774c13c126a8b5af4daa79384f4d826534c95a02d76afb39e2ab64e3"
+checksum = "c6d7d7104419e9f286686dbf55e39bcd6671b36c3e3d65eab354be7941b0d03e"
 dependencies = [
  "encode_unicode",
  "libc",
  "unicode-width 0.2.3",
- "windows-sys 0.61.2",
+ "windows-link",
 ]
 
 [[package]]
@@ -2049,7 +2049,7 @@ version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "25f104b501bf2364e78d0d3974cbc774f738f5865306ed128e1e0d7499c0ad96"
 dependencies = [
- "console 0.16.6",
+ "console 0.16.7",
  "fuzzy-matcher",
  "shell-words",
  "tempfile",
@@ -3529,7 +3529,7 @@ version = "1.49.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b67d3d2e287e4b86c10b3f3b641033d1f89b74bdb39d05f34952e2b9a6fe21cd"
 dependencies = [
- "console 0.16.6",
+ "console 0.16.7",
  "once_cell",
  "serde",
  "similar 2.7.0",
@@ -5877,7 +5877,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "comfy-table",
- "console 0.16.6",
+ "console 0.16.7",
  "derive-getters",
  "dialoguer",
  "dircpy",
@@ -6120,7 +6120,7 @@ name = "rover-print"
 version = "0.0.0"
 dependencies = [
  "clap",
- "console 0.16.6",
+ "console 0.16.7",
  "mockall",
  "rstest",
  "sealed_test",
@@ -6157,7 +6157,7 @@ dependencies = [
  "anyhow",
  "bon",
  "camino",
- "console 0.16.6",
+ "console 0.16.7",
  "dunce",
  "encoding_rs 0.8.44",
  "globwalk",
@@ -8796,7 +8796,7 @@ dependencies = [
  "cargo_metadata",
  "chrono",
  "clap",
- "console 0.16.6",
+ "console 0.16.7",
  "dialoguer",
  "flate2",
  "http",
