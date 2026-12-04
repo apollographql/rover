@@ -34,6 +34,13 @@ pub enum AuthCommand {
 }
 
 impl Auth {
+    pub(crate) const fn can_authenticate(&self) -> bool {
+        matches!(
+            self.command,
+            AuthCommand::Whoami(_) | AuthCommand::Grants(_)
+        )
+    }
+
     pub(crate) async fn run(
         &self,
         client_config: StudioClientConfig,
