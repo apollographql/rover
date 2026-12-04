@@ -72,7 +72,10 @@ impl Config {
             Command::Whoami(command) => {
                 command
                     .run(
-                        rover.get_client_config().await?,
+                        rover
+                            .get_client_config()
+                            .await?
+                            .with_external_authentication(None),
                         profile,
                         &rover_print::print::stderr::default(),
                     )

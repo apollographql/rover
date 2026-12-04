@@ -17,7 +17,7 @@ When those sources conflict with assumptions, follow the repo sources of truth.
 ## Repo Map
 
 - `src/command/*`: CLI nouns, verbs, argument parsing, and command wiring.
-- `src/cli.rs`, `src/lib.rs`, `src/command/output.rs`, `src/options`, `src/error`, `src/utils`: shared CLI behavior, output shaping, errors, options, and utilities.
+- `src/cli/mod.rs`, `src/lib.rs`, `src/command/output.rs`, `src/options`, `src/error`, `src/utils`: shared CLI behavior, output shaping, errors, options, and utilities.
 - `crates/*`: shared libraries and lower-level functionality used by the main CLI.
 - `tests/integration`: targeted CLI behavior tests.
 - `tests/e2e`: slower end-to-end coverage and fixture-driven command tests.
