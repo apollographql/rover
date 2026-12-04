@@ -10,6 +10,8 @@ fn whoami_response() -> Value {
         "data": {
             "me": {
                 "__typename": "User",
+                "name": "Grace Hopper",
+                "email": "grace@example.com",
                 "id": "a-user-id",
                 "asActor": { "type": "USER" }
             }
