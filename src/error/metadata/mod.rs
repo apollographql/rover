@@ -39,6 +39,17 @@ pub struct RoverErrorMetadata {
 /// and creating `Suggestion`s and `Code`s where applicable
 impl From<&mut anyhow::Error> for RoverErrorMetadata {
     fn from(error: &mut anyhow::Error) -> Self {
+        // External authentication is checked first so its code survives any wrapping. Neither a
+        // plugin failure nor a Federation 1 error can carry one, so the order between them and
+        // this check doesn't change any code.
+        let external_code =
+            crate::utils::external_auth::external_auth_failure(error).map(RoverErrorCode::from);
+        if let Some(code) = external_code {
+            return RoverErrorMetadata {
+                code: Some(code),
+                ..Default::default()
+            };
+        }
         // A plugin failure is the most specific explanation an error can have,
         // so it decides the code even when a caller has wrapped it.
         if let Some(plugin_failure) = plugin::error::find_in_chain(error) {
@@ -424,6 +435,7 @@ impl From<&mut anyhow::Error> for RoverErrorMetadata {
                 ),
                 RoverClientError::ServiceReady(_) => (None, None),
                 RoverClientError::Service { .. } => (None, None),
+                // Reported by the external-authentication check at the top of this function.
                 RoverClientError::ExternalAuth(_) => (None, None),
                 RoverClientError::InvalidTimestamp(_) => (None, None),
                 RoverClientError::ApiKeyNotFound { .. } => (None, None),
