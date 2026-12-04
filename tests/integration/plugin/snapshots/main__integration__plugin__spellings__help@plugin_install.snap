@@ -15,6 +15,8 @@ Options:
           Overwrite any existing binary without prompting for confirmation
       --no-download
           Never download: use the plugin if it's already installed, and fail, naming it, if it isn't
+      --no-save
+          Install the named plugins without recording them: neither `rover.yaml` nor `plugin-versions.lock` changes
   -g, --global
           Install into the global install root, shared by every project, even inside a project that has its own
   -m, --manifest-path <FILE>

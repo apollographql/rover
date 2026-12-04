@@ -12,6 +12,8 @@ mod list;
 mod lockfile;
 mod manifest;
 #[cfg(not(target_env = "musl"))]
+mod no_save;
+#[cfg(not(target_env = "musl"))]
 mod offline;
 #[cfg(not(target_env = "musl"))]
 mod opt_in;
