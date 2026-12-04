@@ -353,6 +353,39 @@ fn external_conflicts_fail_before_graphql_or_oauth(
 }
 
 #[rstest]
+#[case::authenticating(
+    &["graph", "fetch", "example@current"][..],
+    vec!["Warning: --access-token-file conflicts with APOLLO_KEY. Remove the conflicting credential inputs to use the application-supplied token. Authentication will fail when an authenticated operation starts."]
+)]
+#[case::local(&["config", "list"][..], vec![])]
+fn only_an_authenticating_command_warns_about_conflicts_at_startup(
+    external_context: ExternalContext,
+    #[case] args: &[&str],
+    #[case] expected: Vec<&str>,
+) {
+    let server = MockServer::start();
+    let unexpected = server.mock(|_, then| {
+        then.status(500);
+    });
+
+    let output = external_context
+        .authenticated_command(&server)
+        .env("APOLLO_KEY", "private-key")
+        .args(args)
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let warnings: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.starts_with("Warning:"))
+        .collect();
+    assert_that!(warnings).is_equal_to(expected);
+    assert_that!(stderr.contains("private-key")).is_false();
+    unexpected.assert_calls(0);
+}
+
+#[rstest]
 #[case::unauthorized(401, json!({"error": TOKEN}), "rejected")]
 #[case::not_acceptable(406, json!({"error": TOKEN}), "rejected")]
 #[case::forbidden(403, json!({"error": TOKEN}), "permission")]
