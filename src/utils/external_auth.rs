@@ -48,13 +48,11 @@ mod tests {
             kind,
         }));
 
-        assert_that!(error.code())
-            .is_some()
-            .is_equal_to(RoverErrorCode::E066);
         assert_that!(error.outcome()).is_equal_to(sputnik::Outcome::UserError);
-        assert_that!(error.to_string()).is_equal_to(format!(
-            "error[E066]: External token source at 'token-source': {kind}\n"
-        ));
+        assert_that!(serde_json::to_value(error).unwrap()).is_equal_to(serde_json::json!({
+            "code": "E066",
+            "message": format!("External token source at 'token-source': {kind}"),
+        }));
     }
 
     #[rstest]
@@ -71,9 +69,10 @@ mod tests {
             )),
         ));
 
-        let rendered = format!("error[{code}]: {message}\n");
-        assert_that!(error.code()).is_some().is_equal_to(code);
         assert_that!(error.outcome()).is_equal_to(sputnik::Outcome::UserError);
-        assert_that!(error.to_string()).is_equal_to(rendered);
+        assert_that!(serde_json::to_value(error).unwrap()).is_equal_to(serde_json::json!({
+            "code": code,
+            "message": message,
+        }));
     }
 }
