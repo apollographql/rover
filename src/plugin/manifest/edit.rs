@@ -80,12 +80,17 @@ impl ManifestEditor {
         })
     }
 
-    /// Declare `plugin` at `request`, replacing any declaration it has.
+    /// Declare `plugin` at `request`, replacing any declaration it has,
+    /// returning whether that changed it. A declaration that already asks
+    /// for `request` is left as written, however it spells it.
     pub fn set(
         &mut self,
         plugin: PluginName,
         request: &VersionRequest,
-    ) -> Result<(), Box<PluginFailure>> {
+    ) -> Result<bool, Box<PluginFailure>> {
+        if self.declared.get(&plugin) == Some(request) {
+            return Ok(false);
+        }
         let document = self.file.ensure_document();
         if document.as_mapping().is_none() {
             // An empty file, or one holding only comments, has no mapping
@@ -109,7 +114,7 @@ impl ManifestEditor {
             ScalarValue::double_quoted(request.to_string()),
         );
         self.declared.insert(plugin, request.clone());
-        Ok(())
+        Ok(true)
     }
 
     /// Remove `plugin`'s declaration, returning whether it had one.
@@ -180,6 +185,11 @@ impl ManifestEditor {
             .get_mapping(PLUGINS)
             .ok_or_else(|| uneditable(&self.path, Uneditable::NotAMapping))?;
         if plugins.is_flow_style() {
+            // `{}` holds nothing to keep as written, so it's replaced like a
+            // `plugins` set to nothing.
+            if plugins.is_empty() {
+                return Ok(None);
+            }
             return Err(uneditable(&self.path, Uneditable::FlowMapping));
         }
         Ok(Some(plugins))
@@ -239,9 +249,9 @@ mod tests {
     }
 
     /// `contents` with `edit` applied, rendered.
-    fn edited(
+    fn edited<T>(
         contents: Option<&str>,
-        edit: impl FnOnce(&mut ManifestEditor) -> Result<(), Box<PluginFailure>>,
+        edit: impl FnOnce(&mut ManifestEditor) -> Result<T, Box<PluginFailure>>,
     ) -> Result<String, String> {
         let (_temp, path) = manifest(contents);
         let mut editor = ManifestEditor::open(&path).map_err(|err| printed(*err))?;
@@ -307,6 +317,10 @@ mod tests {
         Some("settings:\n  APOLLO_TELEMETRY_DISABLED: true\n"),
         "settings:\n  APOLLO_TELEMETRY_DISABLED: true\nplugins:\n  router: \"=2.1.0\"\n"
     )]
+    #[case::an_empty_flow_mapping(
+        Some("plugins: {}\nsettings:\n  APOLLO_TELEMETRY_DISABLED: true\n"),
+        "plugins:\n  router: \"=2.1.0\"\nsettings:\n  APOLLO_TELEMETRY_DISABLED: true\n"
+    )]
     #[case::plugins_set_to_nothing(
         Some("plugins:\nsettings:\n  APOLLO_TELEMETRY_DISABLED: true\n"),
         "plugins:\n  router: \"=2.1.0\"\nsettings:\n  APOLLO_TELEMETRY_DISABLED: true\n"
@@ -339,6 +353,35 @@ mod tests {
         assert_that!(result)
             .is_ok()
             .is_equal_to(contents.unwrap_or_default().to_string());
+    }
+
+    #[rstest]
+    #[case::already_declared_so(PluginName::Supergraph, VersionRequest::Major(2), false, COMMENTED.to_string())]
+    #[case::declared_otherwise(
+        PluginName::Supergraph,
+        VersionRequest::Major(3),
+        true,
+        COMMENTED.replace("supergraph: '2'", "supergraph: \"3\"")
+    )]
+    #[case::not_declared(
+        PluginName::ApolloMcpServer,
+        VersionRequest::Major(1),
+        true,
+        format!("{COMMENTED}  apollo-mcp-server: \"1\"\n")
+    )]
+    fn setting_a_plugin_says_whether_it_changed_the_file(
+        #[case] plugin: PluginName,
+        #[case] request: VersionRequest,
+        #[case] changed: bool,
+        #[case] expected: String,
+    ) {
+        let (_temp, path) = manifest(Some(COMMENTED));
+        let mut editor = ManifestEditor::open(&path).unwrap();
+
+        let set = editor.set(plugin, &request).map_err(|err| printed(*err));
+
+        assert_that!((set, editor.render().map_err(|err| printed(*err))))
+            .is_equal_to((Ok(changed), Ok(expected)));
     }
 
     #[test]

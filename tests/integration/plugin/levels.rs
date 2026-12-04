@@ -261,8 +261,14 @@ fn manifest_path_overrides_discovery(mut two_levels: TwoLevels) {
     assert_that!((code, &json["data"]["plugins"]))
         .named(&json.to_string())
         .is_equal_to((Some(0), &downloaded(&two_levels, Level::Project)));
-    assert_that!(lockfile(&two_levels.project.rover_dir()))
-        .is_equal_to(Some(format!("{HEADER}{LOCKED}")));
+    assert_that!((
+        fs::read_to_string(&manifest).unwrap(),
+        lockfile(&two_levels.project.rover_dir()),
+    ))
+    .is_equal_to((
+        "plugins:\n  supergraph: \"=2.9.3\"\n".to_string(),
+        Some(format!("{HEADER}{LOCKED}")),
+    ));
     // The project the working directory is in is ignored entirely.
     assert_that!(fs::read_dir(&nested).unwrap().count()).is_equal_to(0);
 }
@@ -313,7 +319,7 @@ fn manifest_path_creates_the_project_root_it_names(two_levels: TwoLevels) {
     ))
     .is_equal_to((
         "bin/\n".to_string(),
-        String::new(),
+        "plugins:\n  supergraph: \"=2.9.3\"\n".to_string(),
         Some(format!("{HEADER}{LOCKED}")),
     ));
     assert_that!(two_levels.global.bin_dir().exists()).is_false();

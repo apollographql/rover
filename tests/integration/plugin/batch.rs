@@ -201,10 +201,13 @@ fn a_batch_where_every_plugin_installs_ends_with_the_summary(two_levels: TwoLeve
     assert_that!(run.stderr.as_str()).is_equal_to(indoc! {"
         downloading the 'supergraph' plugin from [registry]/tar/supergraph/[target]/v2.9.3
         the 'supergraph' plugin was successfully installed to [project]/.rover/bin/supergraph-v2.9.3
+        Declared `supergraph` as `=2.9.3` in this project's `rover.yaml`.
         downloading the 'router' plugin from [registry]/tar/router/[target]/v2.1.0
         the 'router' plugin was successfully installed to [project]/.rover/bin/router-v2.1.0
+        Declared `router` as `=2.1.0` in this project's `rover.yaml`.
         downloading the 'apollo-mcp-server' plugin from [registry]/tar/apollo-mcp-server/[target]/v1.0.0
         the 'apollo-mcp-server' plugin was successfully installed to [project]/.rover/bin/apollo-mcp-server-v1.0.0
+        Declared `apollo-mcp-server` as `=1.0.0` in this project's `rover.yaml`.
         3 plugins: 3 installed.
     "});
 }
@@ -257,6 +260,7 @@ fn a_rerun_installs_only_what_failed(two_levels: TwoLevels) {
         `supergraph` v2.9.3 is already installed in this project.
         downloading the 'router' plugin from [registry]/tar/router/[target]/v2.1.0
         the 'router' plugin was successfully installed to [project]/.rover/bin/router-v2.1.0
+        Declared `router` as `=2.1.0` in this project's `rover.yaml`.
         `apollo-mcp-server` v1.0.0 is already installed in this project.
         3 plugins: 1 installed, 2 already installed.
     "});

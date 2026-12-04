@@ -1,6 +1,8 @@
 #[cfg(not(target_env = "musl"))]
 mod batch;
 #[cfg(not(target_env = "musl"))]
+mod declare;
+#[cfg(not(target_env = "musl"))]
 mod from_lockfile;
 #[cfg(not(target_env = "musl"))]
 mod install;

@@ -1,4 +1,5 @@
 mod batch;
+mod declare;
 mod in_scope;
 mod output;
 mod project_root;
@@ -12,6 +13,7 @@ use rover_print::{print::Print, style::StyledText};
 pub(crate) use self::batch::BatchInstallFailure;
 use self::{
     batch::Tally,
+    declare::Declaring,
     in_scope::{InScope, nothing_to_install},
     output::PluginInstallOutput,
     project_root::NewProjectRoot,
@@ -87,6 +89,13 @@ pub struct PluginInstall {
 
     #[clap(flatten)]
     pub(crate) elv2_license_accepter: LicenseAccepter,
+
+    /// Record what is installed in the lockfile alone, never in
+    /// `rover.yaml`, as the deprecated `rover install --plugin` always has:
+    /// scripts written for it don't expect Rover to edit a file people write
+    /// by hand.
+    #[arg(skip)]
+    pub(crate) without_declaring: bool,
 }
 
 impl PluginInstall {
@@ -159,6 +168,20 @@ impl PluginInstall {
                 })
                 .collect()
         };
+        // Only a plugin named on the command line is declared: one installed
+        // because it's in scope is declared already, or locked without being
+        // declared, and stays that way.
+        let declaring = level
+            .as_deref()
+            .filter(|_| !self.plugins.is_empty() && !self.without_declaring)
+            .map(|level| Declaring::at(level, project_manifest.as_deref()));
+        if let Some(declaring) = &declaring {
+            declaring.check(
+                installs
+                    .iter()
+                    .map(|(request, _)| (request.plugin, &request.request)),
+            )?;
+        }
         let plugins = installs
             .iter()
             .map(|(request, _)| Plugin::from_request(request.plugin, &request.request))
@@ -199,13 +222,19 @@ impl PluginInstall {
                         continue;
                     }
                 };
-                if *record && let Some(level) = &level {
-                    self.record(level, request, &provenance)?;
-                }
+                let declared = match &level {
+                    Some(level) if *record => {
+                        self.record(level, request, &provenance, declaring.as_ref())?
+                    }
+                    _ => None,
+                };
                 // A download has already reported itself; anything else would
                 // otherwise succeed in silence, which reads as though nothing
                 // happened.
                 if let Some(message) = provenance.install_confirmation() {
+                    stderr.print(&StyledText::plain(message));
+                }
+                if let Some(message) = declared {
                     stderr.print(&StyledText::plain(message));
                 }
                 installed.push(provenance);
@@ -250,19 +279,26 @@ impl PluginInstall {
     }
 
     /// Record in `level`'s lockfile that `request` installed `installed`,
-    /// leaving every other plugin's entry as it was.
+    /// leaving every other plugin's entry as it was, and declare `request` in
+    /// the manifest `declaring` names, if any. Returns what to tell the user
+    /// about the declaration, when it changed the manifest.
+    ///
+    /// The declaration is written only alongside the lockfile entry: a
+    /// plugin declared but not locked is drift every plugin-using command
+    /// refuses to run with.
     fn record(
         &self,
         level: &Utf8Path,
         request: &PluginRequest,
         installed: &PluginProvenance,
-    ) -> RoverResult<()> {
+        declaring: Option<&Declaring>,
+    ) -> RoverResult<Option<String>> {
         // With downloads disabled, a floating request was resolved against
         // nothing: the newest release on disk is not what it resolves to, and
         // locking it would say so. An exact request needs no resolving.
         let resolved = self.download_control().is_none() || !request.request.is_floating();
         if !resolved || !belongs_in_lockfile(installed, level) {
-            return Ok(());
+            return Ok(None);
         }
         let path = level.join(LOCKFILE);
         // Read again rather than reuse the first read: another install may
@@ -276,7 +312,10 @@ impl PluginInstall {
                 checksum: None,
             })
             .write(&path, &LockfileWrite(()))?;
-        Ok(())
+        declaring
+            .map(|declaring| declaring.declare(request.plugin, &request.request))
+            .transpose()
+            .map(Option::flatten)
     }
 
     /// The manifest of the project this installs into, or `None` to install
