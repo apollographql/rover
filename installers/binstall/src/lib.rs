@@ -66,7 +66,7 @@ pub fn get_home_dir_path() -> Result<Utf8PathBuf, InstallerError> {
 }
 
 /// The error for a machine with no home directory to install under.
-pub(crate) fn no_home() -> InstallerError {
+pub(crate) const fn no_home() -> InstallerError {
     if cfg!(windows) {
         InstallerError::NoHomeWindows
     } else {

@@ -46,3 +46,6 @@ serial_test = { workspace = true }
 speculoos = { workspace = true }
 tokio = { workspace = true }
 tar = { workspace = true }
+
+[lints]
+workspace = true
