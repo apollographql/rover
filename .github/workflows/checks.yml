@@ -241,11 +241,24 @@ jobs:
             exit 1
           fi
 
+          # The test binary is run directly rather than through `cargo test`,
+          # so cargo doesn't set CARGO_BIN_EXE_rover for it. assert_cmd's
+          # fallback guesses the path from the test executable's location,
+          # which doesn't hold with newer cargo build layouts, so pass it.
+          ROVER_BIN="$(cargo build --locked -p rover --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .target.name == "rover" and (.target.kind | index("bin"))) | .executable' \
+            | tail -1)"
+
+          if [ -z "$ROVER_BIN" ] || [ "$ROVER_BIN" = "null" ]; then
+            echo '::error::Could not find the built rover binary, so the offline tests did not run.'
+            exit 1
+          fi
+
           # A network namespace with no interface but loopback, which starts
           # down. Nothing inside it can reach out, which is the whole point:
           # these tests refuse to pass anywhere a connection could succeed.
           sudo unshare --net -- bash -c \
-            "ip link set lo up && ROVER_TEST_NETWORK_DENIED=1 '$BIN' --ignored --nocapture"
+            "ip link set lo up && ROVER_TEST_NETWORK_DENIED=1 CARGO_BIN_EXE_rover='$ROVER_BIN' '$BIN' --ignored --nocapture"
 
 
   test_minimal_glibc:

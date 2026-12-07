@@ -129,8 +129,6 @@ apollo-language-server = { version = "=0.11.0", default-features = false, featur
 # tree-sitter grammars for client extraction
 tree-sitter = "0.27"
 tree-sitter-typescript = "0.23"
-tree-sitter-swift = "0.7"
-tree-sitter-kotlin-ng = "1"
 
 # crates.io dependencies
 anyhow = "1"
@@ -255,7 +253,6 @@ windows-native-keyring-store = "1.0"
 ### rover specific dependencies
 [dependencies]
 anyhow = { workspace = true }
-assert_fs = { workspace = true }
 async-trait = { workspace = true }
 apollo-compiler = { workspace = true }
 apollo-language-server = { workspace = true }
@@ -333,8 +330,6 @@ url = { workspace = true, features = ["serde"] }
 url-static = { workspace = true }
 tree-sitter = { workspace = true }
 tree-sitter-typescript = { workspace = true }
-tree-sitter-swift = { workspace = true }
-tree-sitter-kotlin-ng = { workspace = true }
 yaml-edit = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
@@ -344,6 +339,7 @@ signal-hook = "0.4"
 apollo-compiler = { workspace = true }
 apollo-parser = { workspace = true }
 assert_cmd = { workspace = true }
+assert_fs = { workspace = true }
 assert-json-diff = { workspace = true }
 bytes = { workspace = true }
 dircpy = "0.3"

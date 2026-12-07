@@ -36,6 +36,8 @@ tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
 tokio-stream = { workspace = true }
 tower = { workspace = true }
 url = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
 which = { workspace = true }
 zip = { workspace = true }
 

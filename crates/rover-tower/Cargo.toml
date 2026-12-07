@@ -6,8 +6,11 @@ edition = "2021"
 
 publish = false
 
+[lints]
+workspace = true
+
 [features]
-test = ["mockall", "pastey"]
+test =["mockall", "pastey"]
 
 [dependencies]
 futures = { workspace = true }

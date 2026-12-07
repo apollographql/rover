@@ -54,6 +54,13 @@ jobs:
             export FEATURES=""
           fi
           cargo build --target ${{ matrix.compile_target.target }} --test e2e ${FEATURES}
+
+          # Newer cargo puts test executables under build/<pkg>/<hash>/out
+          # instead of deps/. The upload and the test jobs expect them in
+          # deps/, so copy them there.
+          DEPS_DIR="target/${{ matrix.compile_target.target }}/debug/deps"
+          mkdir -p "$DEPS_DIR"
+          find "target/${{ matrix.compile_target.target }}/debug/build" -type f -path '*/out/e2e-*' \( -name '*.exe' -o ! -name '*.*' \) -exec cp {} "$DEPS_DIR/" \;
       - uses: ./.github/actions/upload-artifact-with-retry
         name: "Store built binaries to use later on"
         with:
