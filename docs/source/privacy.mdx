@@ -33,7 +33,7 @@ For more information on the data Apollo collects, see [our privacy policy](https
 
 ## Request trace headers
 
-Every request Rover sends to the GraphOS Platform API, or to the registry URL you've configured in its place, carries two [W3C Trace Context](https://www.w3.org/TR/trace-context/) headers, so Apollo can follow a failed command through its services:
+Every request Rover sends to the GraphOS Platform API, or to to a custom registry URL you've configured, carries two [W3C Trace Context](https://www.w3.org/TR/trace-context/) headers, so Apollo can follow a failed command through its services:
 
 - `traceparent` holds a version, a trace ID, a parent ID, and trace flags. The trace ID is randomly generated each time you run `rover` and is shared by every Platform API request in that run. The parent ID is randomly generated for each attempt of a request, including retries.
 - `tracestate` holds a single entry, `rover=retries:<n>`, where `<n>` is the number of earlier attempts of the same request: `0` for the first attempt, `1` for the first retry, and so on.
