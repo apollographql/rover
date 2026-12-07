@@ -914,7 +914,6 @@ dependencies = [
  "bon",
  "bytes",
  "camino",
- "cc",
  "directories-next",
  "flate2",
  "futures",
