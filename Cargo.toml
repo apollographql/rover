@@ -253,7 +253,6 @@ windows-native-keyring-store = "1.0"
 ### rover specific dependencies
 [dependencies]
 anyhow = { workspace = true }
-assert_fs = { workspace = true }
 async-trait = { workspace = true }
 apollo-compiler = { workspace = true }
 apollo-language-server = { workspace = true }
@@ -340,6 +339,7 @@ signal-hook = "0.4"
 apollo-compiler = { workspace = true }
 apollo-parser = { workspace = true }
 assert_cmd = { workspace = true }
+assert_fs = { workspace = true }
 assert-json-diff = { workspace = true }
 bytes = { workspace = true }
 dircpy = "0.3"
