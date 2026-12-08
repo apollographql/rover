@@ -5,6 +5,10 @@
   ],
   ignorePaths: [".github/workflows/issue-triage.lock.yml"],
   platformAutomerge: true,
+  // Wait before proposing a new release: a malicious or compromised release
+  // is usually yanked within days, and Renovate PRs build and run code in CI
+  // before anyone reviews it. Vulnerability fixes aren't delayed.
+  minimumReleaseAge: "3 days",
   packageRules: [
     {
       matchPackageNames: ["apollographql/federation-rs"],
