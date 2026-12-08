@@ -132,7 +132,15 @@ jobs:
           rustflags: ""
           build-warnings: warn
 
-      - name: Build and package (macOS)
+      # Compiling runs every dependency's build scripts and proc macros, so it
+      # happens here, without the signing and notarization secrets. The step
+      # after this one gets them, and it compiles nothing.
+      - name: Build (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: cargo xtask dist
+
+      - name: Sign, notarize and package (macOS)
         if: runner.os == 'macOS'
         shell: bash
         env:
@@ -142,10 +150,11 @@ jobs:
           MACOS_CERT_BUNDLE_BASE64: ${{ secrets.MACOS_CERT_BUNDLE_BASE64 }}
           MACOS_CERT_BUNDLE_PASSWORD: ${{ secrets.MACOS_CERT_BUNDLE_PASSWORD }}
           APPLE_NOTARIZATION_PASSWORD: ${{ secrets.MACOS_NOTARIZATION_PASSWORD }}
-        run: |
-          # Copy the GraphQL schema exactly once across the whole release, using ARM MacOS is 
-          # an arbitrary choice to accomplish that.
-          cargo xtask package --rebuild ${{ matrix.platform == 'arm_macos' && '--copy-schema' || '' }}
+        # Run the xtask binary the step above built, not `cargo xtask`, so
+        # cargo can't decide to rebuild anything while the secrets are set.
+        # Copy the GraphQL schema exactly once across the whole release, using
+        # ARM macOS is an arbitrary choice to accomplish that.
+        run: ./target/debug/xtask package ${{ matrix.platform == 'arm_macos' && '--copy-schema' || '' }}
 
       - name: Build and package
         if: runner.os != 'macOS'
