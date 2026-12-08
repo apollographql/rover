@@ -48,19 +48,42 @@ jobs:
       - name: Build binaries
         shell: bash
         run: |
+          set -euo pipefail
+
           if [ -n "${{ inputs.features }}" ]; then
             export FEATURES="--features ${{ inputs.features }}"
           else
             export FEATURES=""
           fi
-          cargo build --target ${{ matrix.compile_target.target }} --test e2e ${FEATURES}
+
+          # Ask cargo which e2e executable it just built rather than globbing
+          # for one: the restored build cache can hold e2e binaries from earlier
+          # builds whose filename hash differs (e.g. after a dependency bump).
+          BIN="$(cargo build --target ${{ matrix.compile_target.target }} --test e2e ${FEATURES} --message-format=json-render-diagnostics \
+            | jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .target.name == "e2e") | .executable' \
+            | tail -1)"
+
+          if [ -z "$BIN" ] || [ "$BIN" = "null" ]; then
+            echo '::error::Could not find the built e2e test binary.'
+            exit 1
+          fi
+          # On Windows cargo reports a `D:\...` path; convert it so the shell
+          # tools below treat it as a path.
+          if command -v cygpath >/dev/null 2>&1; then
+            BIN="$(cygpath -u "$BIN")"
+          fi
+          echo "Built e2e binary: $BIN"
 
           # Newer cargo puts test executables under build/<pkg>/<hash>/out
-          # instead of deps/. The upload and the test jobs expect them in
-          # deps/, so copy them there.
+          # instead of deps/. The upload and the test jobs expect exactly one
+          # e2e binary in deps/, so drop any stale ones and copy this one there.
           DEPS_DIR="target/${{ matrix.compile_target.target }}/debug/deps"
+          NAME="$(basename "$BIN")"
           mkdir -p "$DEPS_DIR"
-          find "target/${{ matrix.compile_target.target }}/debug/build" -type f -path '*/out/e2e-*' \( -name '*.exe' -o ! -name '*.*' \) -exec cp {} "$DEPS_DIR/" \;
+          find "$DEPS_DIR" -maxdepth 1 -type f -name 'e2e-*' \( -name '*.exe' -o ! -name '*.*' \) ! -name "$NAME" -delete
+          if [ ! "$BIN" -ef "$DEPS_DIR/$NAME" ]; then
+            cp "$BIN" "$DEPS_DIR/$NAME"
+          fi
       - uses: ./.github/actions/upload-artifact-with-retry
         name: "Store built binaries to use later on"
         with:
@@ -197,7 +220,11 @@ jobs:
           command: |
             E2E_BINARY=$(find ./${{ matrix.testing_target.binary_under_test }}/deps -type f ! -name "*.*" -and -name "e2e-*")
             echo "Found '$E2E_BINARY'"
-            $E2E_BINARY --ignored --nocapture
+            if [ -z "$E2E_BINARY" ] || [ "$(printf '%s\n' "$E2E_BINARY" | wc -l)" -ne 1 ]; then
+              echo '::error::Expected exactly one e2e test binary in the build artifact.'
+              exit 1
+            fi
+            "$E2E_BINARY" --ignored --nocapture
 
       - name: Run Smoke Tests (Windows)
         if: ${{ contains(matrix.testing_target.binary_under_test, 'windows')}}
@@ -225,9 +252,13 @@ jobs:
           timeout_minutes: 10
           shell: pwsh
           command: |
-            $E2E_BINARY=Get-ChildItem -Path .\${{ matrix.testing_target.binary_under_test }}\deps -File | Where-Object { $_.Name -like 'e2e-*.exe' } | ForEach-Object { $_.FullName }
+            $E2E_BINARY=@(Get-ChildItem -Path .\${{ matrix.testing_target.binary_under_test }}\deps -File | Where-Object { $_.Name -like 'e2e-*.exe' } | ForEach-Object { $_.FullName })
             Write-Output "Found '$E2E_BINARY'"
-            & $E2E_BINARY --ignored --nocapture
+            if ($E2E_BINARY.Count -ne 1) {
+              Write-Output '::error::Expected exactly one e2e test binary in the build artifact.'
+              exit 1
+            }
+            & $E2E_BINARY[0] --ignored --nocapture
 
   docker_smoke_tests:
     name: Build & smoke-test Docker image (${{ matrix.platform }})
