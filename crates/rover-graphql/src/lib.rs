@@ -217,17 +217,36 @@ impl<Q: GraphQLQuery> GraphQLRequest<Q> {
     }
 }
 
+/// Where a [`GraphQLService`] sends its requests, and so whose errors it is reading.
+#[derive(Clone, Debug)]
+enum Destination {
+    /// Apollo Studio. The inner service supplies the URI, and Studio's errors can reject the
+    /// user's Apollo credential.
+    Studio,
+    /// A customer's own GraphQL endpoint. Its errors say nothing about the Apollo credential,
+    /// even when the message looks like a rejection.
+    Endpoint(Url),
+}
+
 /// [`Layer`] that wraps a service with GraphQL middleware
-#[derive(Default)]
 pub struct GraphQLLayer {
-    endpoint: Option<Url>,
+    destination: Destination,
 }
 
 impl GraphQLLayer {
-    /// Constructs a new [`GraphQLLayer`]
+    /// Constructs a [`GraphQLLayer`] for a customer's own GraphQL endpoint
     pub const fn new(endpoint: Url) -> GraphQLLayer {
         GraphQLLayer {
-            endpoint: Some(endpoint),
+            destination: Destination::Endpoint(endpoint),
+        }
+    }
+
+    /// Constructs a [`GraphQLLayer`] for Apollo Studio, whose URI the inner service supplies.
+    /// Only a layer built this way treats a Studio credential-rejection message as
+    /// [`GraphQLServiceError::InvalidCredentials`].
+    pub const fn studio() -> GraphQLLayer {
+        GraphQLLayer {
+            destination: Destination::Studio,
         }
     }
 }
@@ -235,7 +254,10 @@ impl GraphQLLayer {
 impl<S> Layer<S> for GraphQLLayer {
     type Service = GraphQLService<S>;
     fn layer(&self, inner: S) -> Self::Service {
-        GraphQLService::new(self.endpoint.clone(), inner)
+        GraphQLService {
+            destination: self.destination.clone(),
+            inner,
+        }
     }
 }
 
@@ -243,13 +265,26 @@ impl<S> Layer<S> for GraphQLLayer {
 #[derive(Clone, Debug)]
 pub struct GraphQLService<S> {
     inner: S,
-    endpoint: Option<Url>,
+    destination: Destination,
 }
 
 impl<S> GraphQLService<S> {
-    /// Constructs a new [`GraphQLService`]
-    pub const fn new(endpoint: Option<Url>, inner: S) -> GraphQLService<S> {
-        GraphQLService { endpoint, inner }
+    /// Constructs a [`GraphQLService`] for a customer's own GraphQL endpoint
+    pub const fn new(endpoint: Url, inner: S) -> GraphQLService<S> {
+        GraphQLService {
+            destination: Destination::Endpoint(endpoint),
+            inner,
+        }
+    }
+
+    /// Constructs a [`GraphQLService`] for Apollo Studio, whose URI the inner service supplies.
+    /// Only a service built this way treats a Studio credential-rejection message as
+    /// [`GraphQLServiceError::InvalidCredentials`].
+    pub const fn studio(inner: S) -> GraphQLService<S> {
+        GraphQLService {
+            destination: Destination::Studio,
+            inner,
+        }
     }
 }
 
@@ -279,10 +314,12 @@ where
         let cloned = self.inner.clone();
         let mut client = std::mem::replace(&mut self.inner, cloned);
 
-        let url = self.endpoint.clone();
-        // A service without its own endpoint talks to Studio. Only Studio's errors can reject a
-        // credential; a customer's endpoint could return the same messages for other reasons.
-        let studio = url.is_none();
+        // Only Studio's errors can reject a credential; a customer's endpoint could return the
+        // same messages for other reasons.
+        let (url, studio) = match &self.destination {
+            Destination::Studio => (None, true),
+            Destination::Endpoint(url) => (Some(url.clone()), false),
+        };
 
         let fut = async move {
             let body = Q::build_query(req.into_inner());
@@ -570,7 +607,7 @@ mod tests {
             future::ready(Ok(mock_http_response))
         });
 
-        let service = GraphQLService::new(None, MockCloneService::new(mock));
+        let service = GraphQLService::studio(MockCloneService::new(mock));
         let request: GraphQLRequest<TestQuery> =
             GraphQLRequest::new(TestQueryVariables { variable: 7 });
         let result = service.oneshot(request).await;
@@ -611,7 +648,7 @@ mod tests {
         });
 
         let service = GraphQLService::new(
-            Some(Url::parse("http://example.com/graphql")?),
+            Url::parse("http://example.com/graphql")?,
             MockCloneService::new(mock),
         );
         let request: GraphQLRequest<TestQuery> =
@@ -626,6 +663,52 @@ mod tests {
         Ok(())
     }
 
+    // Even with partial `data`, a customer's own endpoint saying "unauthorized" is reported as
+    // the endpoint's own partial error, never as a rejection of the Apollo credential.
+    #[rstest]
+    #[case::unauthorized("Unauthorized")]
+    #[case::studio_status_message("406: Not Acceptable")]
+    #[tokio::test]
+    pub async fn test_a_customer_endpoint_never_rejects_the_apollo_credential_with_partial_data(
+        #[case] message: &str,
+    ) -> Result<()> {
+        let message = message.to_string();
+        let mut mock = MockHttpService::new();
+        expect_poll_ready!(mock);
+        mock.expect_call().returning(move |_| {
+            let error = graphql_client::Error {
+                message: message.clone(),
+                locations: None,
+                path: None,
+                extensions: None,
+            };
+            let graphql_response: graphql_client::Response<TestQueryResponse> =
+                graphql_client::Response {
+                    data: Some(TestQueryResponse { inner_data: 0 }),
+                    errors: Some(vec![error]),
+                    extensions: None,
+                };
+            future::ready(Ok(http::Response::builder()
+                .body(Full::new(Bytes::from(
+                    serde_json::to_vec(&graphql_response).unwrap(),
+                )))
+                .unwrap()))
+        });
+
+        let service = GraphQLService::new(
+            Url::parse("http://example.com/graphql")?,
+            MockCloneService::new(mock),
+        );
+        let request: GraphQLRequest<TestQuery> =
+            GraphQLRequest::new(TestQueryVariables { variable: 7 });
+        let result = service.oneshot(request).await;
+
+        assert_that!(result)
+            .is_err()
+            .matches(|err| matches!(err, GraphQLServiceError::PartialError { .. }));
+        Ok(())
+    }
+
     // Same credential-rejection messages, but the response also carries a
     // (partial) `data` field - confirms the check isn't skipped just because
     // `data` happened to be present.
@@ -634,6 +717,7 @@ mod tests {
     #[case::invalid_credentials_only("Invalid credentials provided")]
     #[case::both("Unauthorized: Invalid credentials provided")]
     #[case::mixed_case("UNAUTHORIZED: INVALID CREDENTIALS PROVIDED")]
+    #[case::studio_status_message("406: Not Acceptable")]
     #[tokio::test]
     pub async fn test_invalid_credentials_with_partial_data(#[case] message: &str) -> Result<()> {
         let message = message.to_string();
@@ -660,7 +744,7 @@ mod tests {
             future::ready(Ok(mock_http_response))
         });
 
-        let service = GraphQLService::new(None, MockCloneService::new(mock));
+        let service = GraphQLService::studio(MockCloneService::new(mock));
         let request: GraphQLRequest<TestQuery> =
             GraphQLRequest::new(TestQueryVariables { variable: 7 });
         let result = service.oneshot(request).await;
@@ -699,7 +783,7 @@ mod tests {
             future::ready(Ok(mock_http_response))
         });
 
-        let service = GraphQLService::new(None, MockCloneService::new(mock));
+        let service = GraphQLService::studio(MockCloneService::new(mock));
         let request: GraphQLRequest<TestQuery> =
             GraphQLRequest::new(TestQueryVariables { variable: 7 });
         let result = service.oneshot(request).await;

@@ -303,9 +303,10 @@ fn handle_graphql_body_errors(
         Ok(())
     } else {
         tracing::debug!("GraphQL response errors: {:?}", errors);
-        // The message says nothing about _why_ the credential was refused, so `StudioClient`
-        // refines this where it can. Only Studio speaks this protocol: a customer's own
-        // subgraph could return the same message for unrelated reasons.
+        // Studio words a credential rejection several ways (a 406 status message, "Unauthorized",
+        // "Invalid credentials"), and none says _why_ the credential was refused, so
+        // `StudioClient` refines this where it can. Only Studio speaks this protocol: a
+        // customer's own subgraph could return the same messages for unrelated reasons.
         // See https://github.com/apollographql/rover/issues/1171.
         let credential_rejected =
             endpoint_kind == EndpointKind::ApolloStudio && errors.rejects_credential();
