@@ -19,14 +19,14 @@ jobs:
       cancel-in-progress: true
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
       pull-requests: write
       issues: read
       actions: read
       id-token: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
 
@@ -56,7 +56,7 @@ jobs:
 
       - name: Run Claude Code Review
         id: claude-review
-        uses: anthropics/claude-code-action@v1
+        uses: anthropics/claude-code-action@d305b0f28abc435c6c13fb5a49abec683fbfc74f # v1.0.296
         env:
           # The review command runs its reviewers as subagents. Run in the
           # background, they're abandoned when the main turn ends, and the
@@ -75,8 +75,12 @@ jobs:
 
             Review the current head even if Claude has already reviewed an earlier commit of this pull request: this run follows new commits, and the earlier review's comments are hidden as outdated once this one posts.
           show_full_output: true
+          # The action asks for a GitHub App token with `contents: write` unless
+          # told otherwise. Claude only reviews and comments here, so it can't
+          # push.
           additional_permissions: |
             actions: read
+            contents: read
 
       # Only after the new review has posted, so a failed run leaves the last
       # good review visible. A failure to hide one comment shouldn't fail the
