@@ -105,8 +105,18 @@ pub enum RoverEnvKey {
     VcsBranch,
     VcsCommit,
     VcsAuthor,
-    NodeModulesBin,
     ChecksTimeoutSeconds,
+    ClientTimeout,
+    RoverDownloadHost,
+    TemplatesApi,
+    GraphRef,
+    RoverAllowAutomaticDownload,
+    OauthAuthorizationUrl,
+    OauthTokenUrl,
+    OauthDeviceAuthorizationUrl,
+    OauthRevocationUrl,
+    OauthWhoamiUrl,
+    OauthClientId,
 }
 
 impl fmt::Display for RoverEnvKey {
@@ -129,6 +139,44 @@ mod tests {
     fn it_parses_config_home() {
         let expected_key = "APOLLO_CONFIG_HOME";
         assert_eq!(&RoverEnvKey::ConfigHome.to_string(), expected_key);
+    }
+
+    #[rstest::rstest]
+    #[case(RoverEnvKey::OauthAuthorizationUrl, "APOLLO_OAUTH_AUTHORIZATION_URL")]
+    #[case(RoverEnvKey::OauthTokenUrl, "APOLLO_OAUTH_TOKEN_URL")]
+    #[case(
+        RoverEnvKey::OauthDeviceAuthorizationUrl,
+        "APOLLO_OAUTH_DEVICE_AUTHORIZATION_URL"
+    )]
+    #[case(RoverEnvKey::OauthRevocationUrl, "APOLLO_OAUTH_REVOCATION_URL")]
+    #[case(RoverEnvKey::OauthWhoamiUrl, "APOLLO_OAUTH_WHOAMI_URL")]
+    #[case(RoverEnvKey::OauthClientId, "APOLLO_OAUTH_CLIENT_ID")]
+    fn it_parses_oauth_settings(#[case] key: RoverEnvKey, #[case] expected: &str) {
+        assert_eq!(&key.to_string(), expected);
+    }
+
+    #[test]
+    fn it_parses_client_timeout() {
+        let expected_key = "APOLLO_CLIENT_TIMEOUT";
+        assert_eq!(&RoverEnvKey::ClientTimeout.to_string(), expected_key);
+    }
+
+    #[test]
+    fn it_parses_rover_download_host() {
+        let expected_key = "APOLLO_ROVER_DOWNLOAD_HOST";
+        assert_eq!(&RoverEnvKey::RoverDownloadHost.to_string(), expected_key);
+    }
+
+    #[test]
+    fn it_parses_templates_api() {
+        let expected_key = "APOLLO_TEMPLATES_API";
+        assert_eq!(&RoverEnvKey::TemplatesApi.to_string(), expected_key);
+    }
+
+    #[test]
+    fn it_parses_graph_ref() {
+        let expected_key = "APOLLO_GRAPH_REF";
+        assert_eq!(&RoverEnvKey::GraphRef.to_string(), expected_key);
     }
 
     #[test]

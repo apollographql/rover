@@ -1,9 +1,9 @@
 use clap::Parser;
 use config::Profile;
 use dialoguer::{Password, theme::ColorfulTheme};
-use houston as config;
-use rover_std::{hyperlink, successln};
-use serde::{Deserialize, Serialize};
+use houston::{self as config, ApiKey, ApiKeyActor, MalformedApiKey};
+use rover_std::hyperlink;
+use serde::Deserialize;
 
 use crate::{
     RoverResult,
@@ -12,7 +12,7 @@ use crate::{
     utils::client::StudioClientConfig,
 };
 
-#[derive(Debug, Clone, Serialize, Deserialize, Parser, Default)]
+#[derive(Debug, Clone, Deserialize, Parser, Default)]
 pub struct ProjectAuthenticationOpt {}
 
 impl ProjectAuthenticationOpt {
@@ -37,14 +37,26 @@ impl ProjectAuthenticationOpt {
 
         let api_key = match password_result {
             Ok(input) => {
+                // Store what we validated: the key was previously checked trimmed and saved
+                // untrimmed, so a pasted trailing newline reached the request headers.
+                let input = input.trim().to_string();
                 if input.is_empty() {
                     return Err(auth_error_to_rover_error(AuthenticationError::EmptyKey));
                 }
 
-                if !input.trim().starts_with("user:") {
-                    return Err(auth_error_to_rover_error(
-                        AuthenticationError::InvalidKeyFormat,
-                    ));
+                // Parsing tells the two failures apart, which `starts_with` couldn't: a garbled
+                // key needs replacing, while a graph key needs the `APOLLO_KEY` guidance that
+                // `NotUserKey` carries.
+                match ApiKey::try_from(input.as_str()) {
+                    Err(MalformedApiKey) => {
+                        return Err(auth_error_to_rover_error(
+                            AuthenticationError::InvalidKeyFormat,
+                        ));
+                    }
+                    Ok(key) if key.actor() != ApiKeyActor::User => {
+                        return Err(auth_error_to_rover_error(AuthenticationError::NotUserKey));
+                    }
+                    Ok(_) => {}
                 }
 
                 input
@@ -56,12 +68,13 @@ impl ProjectAuthenticationOpt {
             }
         };
 
-        Profile::set_api_key(&profile.profile_name, &client_config.config, &api_key).map_err(
-            |e| auth_error_to_rover_error(AuthenticationError::SystemError(e.to_string())),
-        )?;
+        let profile_handle = Profile::new(&profile.profile_name, &client_config.config);
+        profile_handle.set_api_key(&api_key).map_err(|e| {
+            auth_error_to_rover_error(AuthenticationError::SystemError(e.to_string()))
+        })?;
 
         // Validate key was stored successfully
-        match Profile::get_credential(&profile.profile_name, &client_config.config) {
+        match profile_handle.get_credential() {
             Ok(credential) => {
                 if credential.api_key.is_empty() || credential.api_key != api_key {
                     return Err(auth_error_to_rover_error(AuthenticationError::SystemError(
@@ -70,18 +83,16 @@ impl ProjectAuthenticationOpt {
                 }
 
                 match client_config.get_authenticated_client(profile) {
-                    Ok(_) => {
-                        successln!("Successfully saved your API key.");
-                        Ok(())
-                    }
+                    // Saved, not yet accepted: the caller confirms it with the registry and
+                    // says so, or removes it.
+                    Ok(_) => Ok(()),
                     Err(e) => {
                         // If authentication fails, remove the key
-                        Profile::set_api_key(&profile.profile_name, &client_config.config, "")
-                            .map_err(|e| {
-                                auth_error_to_rover_error(AuthenticationError::SystemError(
-                                    e.to_string(),
-                                ))
-                            })?;
+                        profile_handle.set_api_key("").map_err(|e| {
+                            auth_error_to_rover_error(AuthenticationError::SystemError(
+                                e.to_string(),
+                            ))
+                        })?;
 
                         Err(auth_error_to_rover_error(
                             AuthenticationError::AuthenticationFailed(e.to_string()),

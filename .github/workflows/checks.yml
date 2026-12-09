@@ -22,13 +22,24 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
+    # Each job installs only the mise tools it uses, listed in `install_args`
+    # (which is also part of mise-action's cache key, so jobs with different
+    # tool sets don't share a cache). `mise run` would otherwise install every
+    # tool in mise.toml before running a task, so turn that off.
+    env:
+      MISE_TASK_RUN_AUTO_INSTALL: "false"
+      MISE_TOOLS: rust aqua:cargo-bins/cargo-binstall cargo:cargo-deny
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: jdx/mise-action@3c2e0cf82a5b2e5249f0d3635a4d83d0ae861518 # v4.2.5
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
         with:
+          # Save caches from main only: other PRs can't reuse a PR's cache, and it evicts main's (10 GB repo limit).
+          cache_save: ${{ github.ref == 'refs/heads/main' }}
+          # Installed in the retried step below; still passed here for the cache key.
           install: false
+          install_args: ${{ env.MISE_TOOLS }}
         env:
           CARGO_NET_RETRY: "5"
       - name: Install mise tools
@@ -36,7 +47,7 @@ jobs:
         with:
           max_attempts: 3
           timeout_minutes: 10
-          command: mise install
+          command: mise install ${{ env.MISE_TOOLS }}
       - run: mise run cargo-deny
 
   fmt:
@@ -48,8 +59,10 @@ jobs:
     steps:
     - uses: actions/checkout@0c366fd6a839edf440554fa01a7085ccba70ac98
     - name: Install nightly@nightly toolchain
-      uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+      uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
       with:
+        # Save caches from main only: other PRs can't reuse a PR's cache, and it evicts main's (10 GB repo limit).
+        cache-save-if: ${{ github.ref == 'refs/heads/main' }}
         toolchain: nightly
         components: rustfmt
     - name: Format
@@ -64,11 +77,35 @@ jobs:
     steps:
     - uses: actions/checkout@0c366fd6a839edf440554fa01a7085ccba70ac98
     - name: Install stable@stable toolchain
-      uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+      uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
       with:
+        # Save caches from main only: other PRs can't reuse a PR's cache, and it evicts main's (10 GB repo limit).
+        cache-save-if: ${{ github.ref == 'refs/heads/main' }}
         components: clippy
     - name: Run Clippy
       run: cargo clippy --locked --workspace --all-features --all-targets
+
+  check_no_default_features:
+    # The musl release build turns off default features (no `composition-js`),
+    # and nothing else builds that configuration - so code that only compiles
+    # with them would otherwise first fail at release time. Like that release
+    # build, this allows warnings: without `composition-js` a lot of code is
+    # unused, and dead-code warnings there aren't worth gating on.
+    name: Check (no default features)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@0c366fd6a839edf440554fa01a7085ccba70ac98
+    - name: Install stable@stable toolchain
+      uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+      with:
+        # Save caches from main only: other PRs can't reuse a PR's cache, and it evicts main's (10 GB repo limit).
+        cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+        build-warnings: warn
+    - name: Check
+      run: cargo check --locked --workspace --no-default-features
 
   test_installers:
     # Gated explicitly as well as transitively. `needs: test` alone would skip
@@ -92,11 +129,21 @@ jobs:
             pkg: rover-win32-x64
             target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.runner }}
+    # Each job installs only the mise tools it uses, listed in `install_args`
+    # (which is also part of mise-action's cache key, so jobs with different
+    # tool sets don't share a cache). `mise run` would otherwise install every
+    # tool in mise.toml before running a task, so turn that off.
+    env:
+      MISE_TASK_RUN_AUTO_INSTALL: "false"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: jdx/mise-action@3c2e0cf82a5b2e5249f0d3635a4d83d0ae861518 # v4.2.5
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+        with:
+          # Save caches from main only: other PRs can't reuse a PR's cache, and it evicts main's (10 GB repo limit).
+          cache_save: ${{ github.ref == 'refs/heads/main' }}
+          install_args: rust node npm:npm aqua:cargo-bins/cargo-binstall cargo:cargo-npm
         env:
           CARGO_NET_RETRY: "5"
       - uses: ./.github/actions/download-artifact-with-retry
@@ -129,20 +176,32 @@ jobs:
             pkg: rover-win32-x64
             binary_path: target/debug/rover.exe
     runs-on: ${{ matrix.runner }}
+    # Each job installs only the mise tools it uses, listed in `install_args`
+    # (which is also part of mise-action's cache key, so jobs with different
+    # tool sets don't share a cache). `mise run` would otherwise install every
+    # tool in mise.toml before running a task, so turn that off.
+    env:
+      MISE_TASK_RUN_AUTO_INSTALL: "false"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: jdx/mise-action@3c2e0cf82a5b2e5249f0d3635a4d83d0ae861518 # v4.2.5
-        env:
-          CARGO_NET_RETRY: "5"
-      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
         with:
+          # rustup, not mise's data directory, holds the toolchain, so there's nothing to cache.
+          cache: false
+          install_args: rust
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          # Save caches from main only: other PRs can't reuse a PR's cache, and it evicts main's (10 GB repo limit).
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
           # This is how we test with musl linux. We check the glibc version in the `check_minimal_glibc` job
           target: ${{ matrix.runner == 'ubuntu-latest' && 'x86_64-unknown-linux-musl' || '' }}
       - if: ${{ matrix.runner == 'ubuntu-latest' }}
         name: Install musl-tools for cross-compiling
-        run: sudo apt-get install --yes --no-install-recommends musl-tools
+        run: |
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install --yes --no-install-recommends -o Acquire::Retries=3 musl-tools
       - run: mise run test ${{ matrix.runner == 'ubuntu-latest' && ' --target x86_64-unknown-linux-musl' || '' }}
       - uses: ./.github/actions/upload-artifact-with-retry
         with:
@@ -150,12 +209,71 @@ jobs:
           path: ${{ matrix.binary_path }}
 
 
+  test_network_denied:
+    name: Test with the network denied
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          # Save caches from main only: other PRs can't reuse a PR's cache, and it evicts main's (10 GB repo limit).
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install strace
+        run: sudo apt-get install --yes --no-install-recommends strace
+      - name: Build rover and the network-denied tests
+        run: |
+          cargo build --locked -p rover
+          cargo test --locked -p rover --test network_denied --no-run
+      - name: Run the offline tests with no route out
+        run: |
+          set -euo pipefail
+
+          BIN="$(cargo test --locked -p rover --test network_denied --no-run --message-format=json \
+            | jq -r 'select(.profile.test == true and .target.name == "network_denied") | .executable' \
+            | tail -1)"
+
+          if [ -z "$BIN" ] || [ "$BIN" = "null" ]; then
+            echo '::error::Could not find the built network-denied test binary, so the offline tests did not run.'
+            exit 1
+          fi
+
+          # The test binary is run directly rather than through `cargo test`,
+          # so cargo doesn't set CARGO_BIN_EXE_rover for it. assert_cmd's
+          # fallback guesses the path from the test executable's location,
+          # which doesn't hold with newer cargo build layouts, so pass it.
+          ROVER_BIN="$(cargo build --locked -p rover --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .target.name == "rover" and (.target.kind | index("bin"))) | .executable' \
+            | tail -1)"
+
+          if [ -z "$ROVER_BIN" ] || [ "$ROVER_BIN" = "null" ]; then
+            echo '::error::Could not find the built rover binary, so the offline tests did not run.'
+            exit 1
+          fi
+
+          # A network namespace with no interface but loopback, which starts
+          # down. Nothing inside it can reach out, which is the whole point:
+          # these tests refuse to pass anywhere a connection could succeed.
+          sudo unshare --net -- bash -c \
+            "ip link set lo up && ROVER_TEST_NETWORK_DENIED=1 CARGO_BIN_EXE_rover='$ROVER_BIN' '$BIN' --ignored --nocapture"
+
+
   test_minimal_glibc:
     name: Test with minimal glibc versions
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
-    container: ghcr.io/apollographql/ci-utility-docker-images/apollo-rust-builder:0.30.12
+    container: ghcr.io/apollographql/ci-utility-docker-images/apollo-rust-builder:0.30.19
+    # Each job installs only the mise tools it uses, listed in `install_args`
+    # (which is also part of mise-action's cache key, so jobs with different
+    # tool sets don't share a cache). `mise run` would otherwise install every
+    # tool in mise.toml before running a task, so turn that off. Node in
+    # particular doesn't load on this image's glibc.
+    env:
+      MISE_TASK_RUN_AUTO_INSTALL: "false"
 
     steps:
     # No `ref:` override. It used to be `github.head_ref || github.ref_name`,
@@ -175,18 +293,20 @@ jobs:
     # owns the checkout.
     - name: Fix git ownership
       run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-    - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
-    - uses: jdx/mise-action@3c2e0cf82a5b2e5249f0d3635a4d83d0ae861518 # v4.2.5
+    - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
       with:
-        install: false
-      env:
-        CARGO_NET_RETRY: "5"
-    - name: Install mise tools
-      uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60 # v4.0.0
+        # Save caches from main only: other PRs can't reuse a PR's cache, and it evicts main's (10 GB repo limit).
+        cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+    # mise 2026.10.19 runs `cargo install` outside the repo, where rustup can't see
+    # rust-toolchain.toml, and this container has no default toolchain. Making the
+    # pinned toolchain the default keeps rust-toolchain.toml the one place it's set.
+    - name: Make the pinned toolchain the rustup default
+      run: rustup default "$(rustup show active-toolchain | awk '{print $1}')"
+    - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
       with:
-        max_attempts: 3
-        timeout_minutes: 30
-        command: mise install
+        # rustup, not mise's data directory, holds the toolchain, so there's nothing to cache.
+        cache: false
+        install_args: rust
     - run: mise run test
     - run: mise run check-glibc
 
@@ -205,9 +325,11 @@ jobs:
       - cargo-deny
       - fmt
       - clippy
+      - check_no_default_features
       - test
       - test_installers
       - test_minimal_glibc
+      - test_network_denied
     runs-on: ubuntu-latest
     steps:
       # Every gate in this workflow keys on `code`, so if that output breaks —
@@ -252,6 +374,7 @@ jobs:
               || needs.test.result == 'skipped'
               || needs.test_installers.result == 'skipped'
               || needs.test_minimal_glibc.result == 'skipped'
+              || needs.test_network_denied.result == 'skipped'
             )
           }}
         run: |

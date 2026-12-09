@@ -8,7 +8,7 @@ use crate::{
     operations::subgraph::check_workflow::runner::{
         subgraph_check_workflow_query, subgraph_check_workflow_status_query,
     },
-    shared::{ChangeSeverity, CheckTaskStatus},
+    shared::{ChangeSeverity, CheckTaskStatus, DownstreamVariantCheckResult},
 };
 
 type QueryVariables = subgraph_check_workflow_query::Variables;
@@ -21,6 +21,11 @@ pub struct CheckWorkflowInput {
     pub graph_ref: GraphRef,
     pub workflow_id: String,
     pub checks_timeout_seconds: u64,
+    /// Whether the checks of contract variants count towards the outcome: a blocking contract
+    /// variant whose own check has failed fails this check, even when the workflow's overall
+    /// status says it passed. Off, the outcome is the workflow's status as Studio reports it,
+    /// and the contract variants are reported as they are.
+    pub include_contract_checks: bool,
 }
 
 impl From<CheckWorkflowInput> for QueryVariables {
@@ -76,6 +81,31 @@ impl From<Option<CheckWorkflowTaskStatus>> for CheckTaskStatus {
             Some(CheckWorkflowTaskStatus::PASSED) => CheckTaskStatus::PASSED,
             Some(CheckWorkflowTaskStatus::PENDING) => CheckTaskStatus::PENDING,
             _ => CheckTaskStatus::FAILED,
+        }
+    }
+}
+
+pub(crate) type QueryDownstreamCheckResult = subgraph_check_workflow_query::SubgraphCheckWorkflowQueryGraphCheckWorkflowTasksOnDownstreamCheckTaskResults;
+
+impl From<QueryDownstreamCheckResult> for DownstreamVariantCheckResult {
+    fn from(result: QueryDownstreamCheckResult) -> Self {
+        DownstreamVariantCheckResult {
+            graph_id: result.downstream_graph_id,
+            variant_name: result.downstream_variant_name,
+            blocking: result.blocking,
+            fails_upstream_workflow: result.fails_upstream_workflow,
+            status: match result.downstream_workflow.map(|workflow| workflow.status) {
+                Some(WorkflowStatus::FAILED) => CheckTaskStatus::FAILED,
+                Some(WorkflowStatus::PASSED) => CheckTaskStatus::PASSED,
+                Some(WorkflowStatus::PENDING) => CheckTaskStatus::PENDING,
+                // Not yet initialized, or the downstream variant was deleted.
+                None => CheckTaskStatus::PENDING,
+                // A status this client's schema snapshot doesn't recognize.
+                // Spelled out explicitly (rather than `_`) so a future schema
+                // regen adding a real new variant is a compile error here,
+                // not a silent fall-through to this same PENDING degrade.
+                Some(WorkflowStatus::Other(_)) => CheckTaskStatus::PENDING,
+            },
         }
     }
 }

@@ -8,11 +8,13 @@ use rover_auth::oauth2::{
 };
 use rover_http::ReqwestService;
 use rover_print::print::PrintExt;
-use serde::Serialize;
 use tower::{Service, ServiceBuilder, ServiceExt};
 
 use super::OauthConfig;
-use crate::{RoverError, RoverErrorSuggestion, RoverOutput, RoverResult, options::ProfileOpt};
+use crate::{
+    RoverError, RoverErrorSuggestion, RoverOutput, RoverResult,
+    options::{ProfileOpt, SettingName},
+};
 
 /// How long to wait for the OAuth server to respond to a single token
 /// revocation request, matching `src/utils/client.rs`'s `ClientTimeout`
@@ -28,34 +30,42 @@ const REVOKE_TIMEOUT: Duration = Duration::from_secs(30);
 struct RevokeHttpError(tower::BoxError);
 
 // Required by `RevokeToken`'s `S::Error: From<B::Error>` bound (`B` is
-// `Full<Bytes>`, whose body error type is `Infallible`) - unreachable in
-// practice, the same way `rover_http::HttpServiceError` handles it.
+// `Full<Bytes>`, whose body error type is `Infallible`). An `Infallible` value
+// can't exist, so this conversion never runs.
 impl From<std::convert::Infallible> for RevokeHttpError {
     fn from(error: std::convert::Infallible) -> Self {
-        RevokeHttpError(Box::new(error))
+        match error {}
     }
 }
 
-#[derive(Debug, Serialize, Parser)]
+#[derive(Debug, Parser)]
 /// Log out, clearing your stored OAuth session
 ///
 /// Revokes the access/refresh tokens stored for the given `--profile` (or
 /// "default") with the OAuth server, then removes them from local storage.
-pub struct Logout {
-    #[clap(flatten)]
-    profile: ProfileOpt,
-}
+pub struct Logout {}
 
 impl Logout {
-    pub async fn run(&self, config: Config, oauth_config: OauthConfig) -> RoverResult<RoverOutput> {
-        let profile_name = &self.profile.profile_name;
+    /// The OAuth settings this invocation actually sends a request to (or
+    /// identifies itself with).
+    pub(super) fn oauth_settings_used(&self) -> Vec<SettingName> {
+        vec![SettingName::OauthClientId, SettingName::OauthRevocationUrl]
+    }
 
-        let Some(session) = Profile::get_oauth_session(profile_name, &config)? else {
+    pub async fn run(
+        &self,
+        config: Config,
+        oauth_config: OauthConfig,
+        profile: &ProfileOpt,
+    ) -> RoverResult<RoverOutput> {
+        let profile_name = &profile.profile_name;
+
+        let Some(session) = Profile::new(profile_name, &config).get_oauth_session()? else {
             return Err(RoverError::new(anyhow::anyhow!(
                 "profile \"{profile_name}\" isn't logged in via `rover auth login`"
             ))
             .with_suggestion(RoverErrorSuggestion::Adhoc(format!(
-                "If you're using a Personal API Key, run `rover config delete --profile {profile_name}` instead."
+                "If you're using a Personal API Key, run `rover config delete {profile_name}` instead."
             ))));
         };
 
@@ -102,12 +112,14 @@ impl Logout {
             };
             if let Err(e) = result {
                 stderr.warnln(format!(
-                    "failed to revoke a token with the OAuth server: {e}. Continuing to remove it locally."
+                    "failed to revoke a token with the OAuth server: {}. Continuing to remove it locally.",
+                    rover_std::format_error_chain(&e)
                 ));
             }
         }
 
-        Profile::delete(profile_name, config)?;
+        // Only the credential: settings stored on the profile are not part of being logged in.
+        Profile::new(profile_name, config).delete_credential()?;
 
         Ok(RoverOutput::MessageResponse {
             msg: format!("Successfully logged out of profile \"{profile_name}\"."),
@@ -135,13 +147,14 @@ mod tests {
     use assert_fs::TempDir;
     use bytes::Bytes;
     use camino::Utf8Path;
-    use houston::{HoustonProblem, Profile};
+    use houston::{HoustonProblem, OauthGrantType, Profile};
     use rover_http::{Full, HttpServiceError, test::MockHttpService};
     use rover_tower::{expect_poll_ready, test::MockCloneService};
     use serial_test::serial;
     use speculoos::prelude::*;
 
     use super::*;
+    use crate::options::ProfileSelection;
 
     fn test_config() -> (Config, TempDir) {
         let tmp_home = TempDir::new().unwrap();
@@ -149,11 +162,14 @@ mod tests {
         (Config::new(Some(&tmp_home_path), None).unwrap(), tmp_home)
     }
 
-    fn logout(profile_name: &str) -> Logout {
-        Logout {
-            profile: ProfileOpt {
-                profile_name: profile_name.to_string(),
-            },
+    fn logout() -> Logout {
+        Logout {}
+    }
+
+    fn profile_opt(profile_name: &str) -> ProfileOpt {
+        ProfileOpt {
+            profile_name: profile_name.to_string(),
+            selection: ProfileSelection::Explicit,
         }
     }
 
@@ -174,16 +190,18 @@ mod tests {
         // A second profile so the deleted one's absence is unambiguous
         // (`ProfileNotFound`) rather than "no profiles left at all"
         // (`NoConfigProfiles`), which would also be true but less precise.
-        Profile::set_api_key("some-other-profile", &config, "some-key").unwrap();
+        Profile::new("some-other-profile", &config)
+            .set_api_key("some-key")
+            .unwrap();
         let profile_name = "revoke-and-delete-success";
-        Profile::set_oauth_tokens(
-            profile_name,
-            &config,
-            "access-token".to_string(),
-            Some("refresh-token".to_string()),
-            None,
-        )
-        .unwrap();
+        Profile::new(profile_name, &config)
+            .set_oauth_tokens(
+                "access-token".to_string(),
+                Some("refresh-token".to_string()),
+                None,
+                OauthGrantType::AuthorizationCode,
+            )
+            .unwrap();
         let session = OAuthSession {
             access_token: "access-token".to_string(),
             refresh_token: Some("refresh-token".to_string()),
@@ -207,25 +225,77 @@ mod tests {
         .await;
 
         assert_that!(result).is_ok();
-        let error = Profile::get_oauth_session(profile_name, &config)
+        let error = Profile::new(profile_name, &config)
+            .get_oauth_session()
             .expect_err("expected the profile to be fully deleted");
         assert_that!(error).matches(|e| matches!(e, HoustonProblem::ProfileNotFound(_)));
+    }
+
+    // FR36: logging out changes the credential only. A setting stored with `rover config set`
+    // is not part of being logged in, and survives it.
+    #[tokio::test]
+    #[serial]
+    async fn revoke_and_delete_keeps_the_settings_stored_on_the_profile() {
+        let (config, _tmp_home) = test_config();
+        let profile_name = "revoke-and-delete-settings";
+        let profile = Profile::new(profile_name, &config);
+        profile
+            .set_oauth_tokens(
+                "access-token".to_string(),
+                Some("refresh-token".to_string()),
+                None,
+                OauthGrantType::AuthorizationCode,
+            )
+            .unwrap();
+        profile
+            .set_setting("APOLLO_REGISTRY_URL", "https://registry.example.com")
+            .unwrap();
+        let session = OAuthSession {
+            access_token: "access-token".to_string(),
+            refresh_token: Some("refresh-token".to_string()),
+        };
+
+        let mut http_service = MockHttpService::new();
+        expect_poll_ready!(http_service, 2);
+        http_service
+            .expect_call()
+            .times(2)
+            .returning(|_| futures::future::ready(Ok(empty_200())));
+        let revoke: RevokeTokenService<_> = RevokeToken::new(MockCloneService::new(http_service));
+
+        let result = Logout::revoke_and_delete(
+            profile_name,
+            &config,
+            &OauthConfig::default(),
+            &session,
+            revoke,
+        )
+        .await;
+
+        assert_that!(result).is_ok();
+        assert_that!(profile.get_setting("APOLLO_REGISTRY_URL"))
+            .is_ok_containing(Some("https://registry.example.com".to_string()));
+        assert_that!(profile.get_oauth_session())
+            .is_err()
+            .matches(|e| matches!(e, HoustonProblem::NoCredential(_)));
     }
 
     #[tokio::test]
     #[serial]
     async fn revoke_and_delete_still_deletes_the_local_credential_when_revocation_fails() {
         let (config, _tmp_home) = test_config();
-        Profile::set_api_key("some-other-profile", &config, "some-key").unwrap();
+        Profile::new("some-other-profile", &config)
+            .set_api_key("some-key")
+            .unwrap();
         let profile_name = "revoke-and-delete-failure";
-        Profile::set_oauth_tokens(
-            profile_name,
-            &config,
-            "access-token".to_string(),
-            Some("refresh-token".to_string()),
-            None,
-        )
-        .unwrap();
+        Profile::new(profile_name, &config)
+            .set_oauth_tokens(
+                "access-token".to_string(),
+                Some("refresh-token".to_string()),
+                None,
+                OauthGrantType::AuthorizationCode,
+            )
+            .unwrap();
         let session = OAuthSession {
             access_token: "access-token".to_string(),
             refresh_token: Some("refresh-token".to_string()),
@@ -249,7 +319,8 @@ mod tests {
         .await;
 
         assert_that!(result).is_ok();
-        let error = Profile::get_oauth_session(profile_name, &config)
+        let error = Profile::new(profile_name, &config)
+            .get_oauth_session()
             .expect_err("expected the profile to be fully deleted even though revocation failed");
         assert_that!(error).matches(|e| matches!(e, HoustonProblem::ProfileNotFound(_)));
     }
@@ -262,10 +333,16 @@ mod tests {
     #[serial]
     async fn run_reports_no_profile_named_when_the_profile_does_not_exist() {
         let (config, _tmp_home) = test_config();
-        Profile::set_api_key("some-other-profile", &config, "some-key").unwrap();
+        Profile::new("some-other-profile", &config)
+            .set_api_key("some-key")
+            .unwrap();
 
-        let error = logout("missing-profile")
-            .run(config, OauthConfig::default())
+        let error = logout()
+            .run(
+                config,
+                OauthConfig::default(),
+                &profile_opt("missing-profile"),
+            )
             .await
             .expect_err("expected logging out of a nonexistent profile to fail");
 
@@ -276,10 +353,16 @@ mod tests {
     #[serial]
     async fn run_reports_not_logged_in_for_a_legacy_api_key_profile() {
         let (config, _tmp_home) = test_config();
-        Profile::set_api_key("legacy-profile", &config, "some-key").unwrap();
+        Profile::new("legacy-profile", &config)
+            .set_api_key("some-key")
+            .unwrap();
 
-        let error = logout("legacy-profile")
-            .run(config, OauthConfig::default())
+        let error = logout()
+            .run(
+                config,
+                OauthConfig::default(),
+                &profile_opt("legacy-profile"),
+            )
             .await
             .expect_err("expected logging out of a legacy API-key profile to fail");
 

@@ -7,7 +7,6 @@ use rover_client::{
     shared::{CheckConfig, GitContext},
 };
 use rover_std::Style;
-use serde::Serialize;
 
 use crate::{
     RoverOutput, RoverResult,
@@ -15,20 +14,20 @@ use crate::{
     utils::client::StudioClientConfig,
 };
 
-#[derive(Debug, Serialize, Parser)]
+#[derive(Debug, Parser)]
 pub struct Check {
     #[clap(flatten)]
     graph: GraphRefOpt,
 
     #[clap(flatten)]
-    profile: ProfileOpt,
-
-    #[clap(flatten)]
-    #[serde(skip_serializing)]
     schema: SchemaOpt,
 
     #[clap(flatten)]
     config: CheckConfigOpts,
+
+    /// If the check should be run asynchronously and exit without waiting for check results
+    #[arg(long)]
+    background: bool,
 }
 
 impl Check {
@@ -37,8 +36,9 @@ impl Check {
         client_config: StudioClientConfig,
         git_context: GitContext,
         checks_timeout_seconds: u64,
+        profile: &ProfileOpt,
     ) -> RoverResult<RoverOutput> {
-        let client = client_config.get_authenticated_client(&self.profile)?;
+        let client = client_config.get_authenticated_client(profile)?;
         let proposed_schema = self
             .schema
             .read_file_descriptor("SDL", &mut std::io::stdin())?;
@@ -61,7 +61,7 @@ impl Check {
             &client,
         )
         .await?;
-        if self.config.background {
+        if self.background {
             Ok(RoverOutput::AsyncCheckResponse(workflow_res))
         } else {
             let check_res = check_workflow::run(
@@ -69,6 +69,7 @@ impl Check {
                     graph_ref: self.graph.graph_ref.clone(),
                     workflow_id: workflow_res.workflow_id,
                     checks_timeout_seconds,
+                    include_contract_checks: self.config.include_contract_checks,
                 },
                 &client,
             )

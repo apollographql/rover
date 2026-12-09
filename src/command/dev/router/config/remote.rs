@@ -50,7 +50,7 @@ impl RemoteRouterConfig {
             };
             let identity = who_am_i
                 .ready()
-                .and_then(|who_am_i| who_am_i.call(WhoAmIRequest::new(credential.origin)))
+                .and_then(|who_am_i| who_am_i.call(WhoAmIRequest::new(credential.origin.into())))
                 .await;
             match identity {
                 Ok(identity) => match identity.key_actor_type {
@@ -94,9 +94,10 @@ impl RemoteRouterConfig {
         home_override: Option<String>,
         api_key_override: Option<String>,
     ) -> Result<Credential, HoustonProblem> {
-        Profile::get_credential(
+        Profile::new(
             &profile.profile_name,
             &Config::new(home_override.as_ref(), api_key_override)?,
         )
+        .get_credential()
     }
 }

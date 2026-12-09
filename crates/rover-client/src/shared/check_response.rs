@@ -3,8 +3,6 @@ use std::{
     str::FromStr,
 };
 
-use comfy_table::{presets::UTF8_FULL, Attribute::Bold, Cell, CellAlignment::Center, Table};
-use rover_std::{hyperlink, Style};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -19,6 +17,11 @@ pub struct CheckWorkflowResponse {
     // The status of the build check, when the workflow includes one.
     #[serde(skip)]
     pub maybe_core_schema_status: Option<CheckTaskStatus>,
+    // Whether the API schema the check proposes differs from the base one, from the API schema
+    // hashes GraphOS reports for the check. None when either hash is missing: the build hasn't
+    // succeeded yet, or the check has no build step (`graph check`).
+    #[serde(skip)]
+    pub maybe_api_schema_modified: Option<bool>,
     // TODO: I didn't have time to refactor this into a list with
     // a common task abstraction.
     pub maybe_operations_response: Option<OperationCheckResponse>,
@@ -27,68 +30,75 @@ pub struct CheckWorkflowResponse {
     pub maybe_custom_response: Option<CustomCheckResponse>,
 
     pub maybe_downstream_response: Option<DownstreamCheckResponse>,
+
+    // The status of every task Studio reported for the workflow, including tasks it returned
+    // no result for and task types Rover doesn't otherwise query, so a failure can always be
+    // attributed to the task that caused it. `get_json` reports these as `task_statuses`.
+    #[serde(skip)]
+    pub task_summaries: Vec<CheckTaskSummary>,
 }
 
 impl CheckWorkflowResponse {
-    pub fn get_output(&self) -> String {
-        let mut msg = String::new();
+    /// The tasks that failed, in a stable order, each listed once.
+    ///
+    /// A task counts as failed when either its rendered response says so (which covers a
+    /// downstream check escalated to a failure by a blocking contract variant) or Studio
+    /// reported it as failed, whether or not it returned a result for it.
+    pub fn failed_tasks(&self) -> Vec<CheckTaskKind> {
+        let response_statuses = [
+            (CheckTaskKind::Build, self.maybe_core_schema_status.as_ref()),
+            (
+                CheckTaskKind::Operations,
+                self.maybe_operations_response
+                    .as_ref()
+                    .map(|response| &response.task_status),
+            ),
+            (
+                CheckTaskKind::Lint,
+                self.maybe_lint_response
+                    .as_ref()
+                    .map(|response| &response.task_status),
+            ),
+            (
+                CheckTaskKind::Proposals,
+                self.maybe_proposals_response
+                    .as_ref()
+                    .map(|response| &response.task_status),
+            ),
+            (
+                CheckTaskKind::Custom,
+                self.maybe_custom_response
+                    .as_ref()
+                    .map(|response| &response.task_status),
+            ),
+            (
+                CheckTaskKind::Downstream,
+                self.maybe_downstream_response
+                    .as_ref()
+                    .map(|response| &response.task_status),
+            ),
+        ];
+        let mut failed: Vec<CheckTaskKind> = response_statuses
+            .into_iter()
+            .filter(|(_, status)| *status == Some(&CheckTaskStatus::FAILED))
+            .map(|(kind, _)| kind)
+            .chain(
+                self.task_summaries
+                    .iter()
+                    .filter(|summary| summary.status == CheckTaskStatus::FAILED)
+                    .map(|summary| summary.kind),
+            )
+            .collect();
+        failed.sort();
+        failed.dedup();
+        failed
+    }
 
-        if let (Some(core_schema_modified), Some(core_schema_status)) = (
-            self.maybe_core_schema_modified,
-            self.maybe_core_schema_status.clone(),
-        ) {
-            Self::append_task_title(&mut msg, "Build Check", core_schema_status);
-            if core_schema_modified {
-                msg.push_str("There were no changes detected in the composed API schema, but the core schema was modified.")
-            } else {
-                msg.push_str("There were no changes detected in the composed schema.")
-            }
-        }
-
-        if let Some(operations_response) = &self.maybe_operations_response {
-            Self::append_task_title(
-                &mut msg,
-                "Operation Check",
-                operations_response.task_status.clone(),
-            );
-            msg.push_str(operations_response.get_output().as_str());
-        }
-
-        if let Some(lint_response) = &self.maybe_lint_response {
-            Self::append_task_title(&mut msg, "Linter Check", lint_response.task_status.clone());
-            msg.push_str(lint_response.get_output().as_str());
-        }
-
-        if let Some(proposals_response) = &self.maybe_proposals_response {
-            Self::append_task_title(
-                &mut msg,
-                "Proposals Check",
-                proposals_response.task_status.clone(),
-            );
-            msg.push_str(proposals_response.get_output().as_str());
-        }
-
-        if let Some(custom_response) = &self.maybe_custom_response {
-            Self::append_task_title(
-                &mut msg,
-                "Custom Check",
-                custom_response.task_status.clone(),
-            );
-            msg.push_str(custom_response.get_output().as_str());
-        }
-
-        if let Some(downstream_response) = &self.maybe_downstream_response {
-            if !downstream_response.blocking_variants.is_empty() {
-                Self::append_task_title(
-                    &mut msg,
-                    "Downstream Check",
-                    downstream_response.task_status.clone(),
-                );
-                msg.push_str(downstream_response.get_output().as_str());
-            }
-        }
-
-        msg.trim_end().to_string()
+    /// The first task of the given kind Studio reported for the workflow, if any.
+    pub fn task_summary(&self, kind: CheckTaskKind) -> Option<&CheckTaskSummary> {
+        self.task_summaries
+            .iter()
+            .find(|summary| summary.kind == kind)
     }
 
     pub fn get_json(&self) -> Value {
@@ -120,32 +130,62 @@ impl CheckWorkflowResponse {
         }
 
         json_result["tasks"] = tasks;
+        json_result["task_statuses"] = json!(self.task_summaries);
 
         json_result
     }
+}
 
-    fn append_task_title(msg: &mut String, title: &str, status: CheckTaskStatus) {
-        if !msg.is_empty() {
-            if !msg.ends_with('\n') {
-                msg.push('\n');
-            }
-            msg.push('\n');
+/// The kinds of task a check workflow can run. The order is the order failures are listed in.
+///
+/// Serialized in snake case, matching the keys of the per-task results in the JSON output.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckTaskKind {
+    Build,
+    ContractFilter,
+    Operations,
+    Lint,
+    Proposals,
+    Custom,
+    Downstream,
+}
+
+impl CheckTaskKind {
+    /// How the task is named in a sentence, as in "caused build checks to fail".
+    pub const fn noun(self) -> &'static str {
+        match self {
+            CheckTaskKind::Build => "build",
+            CheckTaskKind::ContractFilter => "contract filter",
+            CheckTaskKind::Operations => "operation",
+            CheckTaskKind::Lint => "linter",
+            CheckTaskKind::Proposals => "proposal",
+            CheckTaskKind::Custom => "custom",
+            CheckTaskKind::Downstream => "downstream",
         }
-        msg.push_str(&Self::task_title(title, status));
     }
 
-    fn task_title(title: &str, status: CheckTaskStatus) -> String {
-        format!(
-            "{} [{}]:\n",
-            Style::Heading.paint(title),
-            match status {
-                CheckTaskStatus::BLOCKED => status.as_ref().to_string(),
-                CheckTaskStatus::FAILED => Style::Failure.paint(status),
-                CheckTaskStatus::PASSED => Style::Success.paint(status),
-                CheckTaskStatus::PENDING => Style::Pending.paint(status),
-            }
-        )
+    /// The task's heading in the check report.
+    pub const fn title(self) -> &'static str {
+        match self {
+            CheckTaskKind::Build => "Build Check",
+            CheckTaskKind::ContractFilter => "Contract Filter Check",
+            CheckTaskKind::Operations => "Operation Check",
+            CheckTaskKind::Lint => "Linter Check",
+            CheckTaskKind::Proposals => "Proposals Check",
+            CheckTaskKind::Custom => "Custom Check",
+            CheckTaskKind::Downstream => "Downstream Check",
+        }
     }
+}
+
+/// The status Studio reported for one task of a check workflow, with its Studio link.
+#[derive(Debug, Clone, Eq, PartialEq, Serialize)]
+pub struct CheckTaskSummary {
+    #[serde(rename = "task")]
+    pub kind: CheckTaskKind,
+    pub status: CheckTaskStatus,
+    pub target_url: Option<String>,
 }
 
 /// CheckResponse is the return type of the
@@ -153,9 +193,9 @@ impl CheckWorkflowResponse {
 #[derive(Debug, Serialize, Clone, Eq, PartialEq)]
 pub struct OperationCheckResponse {
     pub task_status: CheckTaskStatus,
-    target_url: Option<String>,
-    operation_check_count: u64,
-    changes: Vec<SchemaChange>,
+    pub target_url: Option<String>,
+    pub operation_check_count: u64,
+    pub changes: Vec<SchemaChange>,
     failure_count: u64,
 }
 
@@ -180,55 +220,6 @@ impl OperationCheckResponse {
             failure_count,
         }
     }
-
-    pub fn get_table(&self) -> String {
-        let mut table = Table::new();
-        table.load_style(UTF8_FULL);
-
-        table.set_header(
-            vec!["Change", "Code", "Description"]
-                .into_iter()
-                .map(|s| Cell::new(s).set_alignment(Center).add_attribute(Bold)),
-        );
-        for check in &self.changes {
-            table.add_row(vec![
-                &check.severity.to_string(),
-                &check.code,
-                &check.description,
-            ]);
-        }
-
-        table.to_string()
-    }
-
-    pub fn get_output(&self) -> String {
-        let mut msg = String::new();
-
-        msg.push_str(&format!(
-            "Compared {} schema changes against {} operations.",
-            self.changes.len(),
-            self.operation_check_count
-        ));
-
-        msg.push('\n');
-
-        if self.changes.is_empty() {
-            msg.push_str("No schema changes detected.\n");
-        } else {
-            msg.push_str(&self.get_table());
-        }
-
-        if let Some(url) = &self.target_url {
-            msg.push_str("View operation check details at: ");
-            msg.push_str(&Style::Link.paint(url));
-        }
-
-        msg
-    }
-
-    pub fn get_json(&self) -> Value {
-        json!(self)
-    }
 }
 
 #[derive(Debug, Serialize, Clone, Eq, PartialEq)]
@@ -238,75 +229,6 @@ pub struct LintCheckResponse {
     pub diagnostics: Vec<Diagnostic>,
     pub errors_count: u64,
     pub warnings_count: u64,
-}
-
-impl LintCheckResponse {
-    pub fn get_table(&self) -> String {
-        let mut table = Table::new();
-        table.load_style(UTF8_FULL);
-
-        table.set_header(
-            vec!["Level", "Coordinate", "Line", "Description"]
-                .into_iter()
-                .map(|s| Cell::new(s).set_alignment(Center).add_attribute(Bold)),
-        );
-
-        for diagnostic in &self.diagnostics {
-            table.add_row(vec![
-                &diagnostic.level,
-                &diagnostic.coordinate,
-                &diagnostic.start_line.to_string(),
-                &diagnostic.message,
-            ]);
-        }
-
-        table.to_string()
-    }
-
-    pub fn get_output(&self) -> String {
-        let mut msg = String::new();
-
-        let error_msg = match self.errors_count {
-            0 => String::new(),
-            1 => "1 error".to_string(),
-            _ => format!("{} errors", self.errors_count),
-        };
-
-        let warning_msg = match self.warnings_count {
-            0 => String::new(),
-            1 => "1 warning".to_string(),
-            _ => format!("{} warnings", self.warnings_count),
-        };
-
-        let plural_errors = match (&error_msg[..], &warning_msg[..]) {
-            ("", "") => match self.diagnostics.len() {
-                1 => format!("{} rule ignored", self.diagnostics.len()),
-                _ => format!("{} rules ignored", self.diagnostics.len()),
-            },
-            ("", _) => warning_msg,
-            (_, "") => error_msg,
-            _ => format!("{error_msg} and {warning_msg}"),
-        };
-
-        if !self.diagnostics.is_empty() {
-            msg.push_str(&format!("Resulted in {plural_errors}."));
-            msg.push('\n');
-            msg.push_str(&self.get_table());
-        } else {
-            msg.push_str("No linting errors or warnings found.");
-            msg.push('\n');
-        }
-        if let Some(url) = &self.target_url {
-            msg.push_str("View linter check details at: ");
-            msg.push_str(&hyperlink(url.as_str()));
-        }
-
-        msg
-    }
-
-    pub fn get_json(&self) -> Value {
-        json!(self)
-    }
 }
 
 #[derive(Debug, Serialize, Clone, Eq, PartialEq)]
@@ -338,62 +260,13 @@ pub struct ProposalsCheckResponse {
     pub proposal_coverage: ProposalsCoverage,
     pub target_url: Option<String>,
     pub related_proposals: Vec<RelatedProposal>,
-}
-
-impl ProposalsCheckResponse {
-    pub fn get_table(&self) -> String {
-        let mut table = Table::new();
-        table.load_style(UTF8_FULL);
-
-        table.set_header(
-            vec!["Status", "Proposal Name"]
-                .into_iter()
-                .map(|s| Cell::new(s).set_alignment(Center).add_attribute(Bold)),
-        );
-
-        for proposal in &self.related_proposals {
-            table.add_row(vec![&proposal.status, &proposal.display_name]);
-        }
-
-        table.to_string()
-    }
-
-    pub fn get_msg(&self) -> String {
-        match self.proposal_coverage {
-            ProposalsCoverage::FULL => "All of the diffs in this change are associated with an approved Proposal.".to_string(),
-            ProposalsCoverage::PARTIAL | ProposalsCoverage::NONE => match self.severity_level {
-                ProposalsCheckSeverityLevel::ERROR => "Your check failed because some or all of the diffs in this change are not in an approved Proposal, and your schema check severity level is set to ERROR.".to_string(),
-                ProposalsCheckSeverityLevel::WARN => "Your check passed with warnings because some or all of the diffs in this change are not in an approved Proposal, and your schema check severity level is set to WARN.".to_string(),
-                ProposalsCheckSeverityLevel::OFF => "Proposal checks are disabled".to_string(),
-            },
-            ProposalsCoverage::OVERRIDDEN => "Proposal check results have been overridden in Studio".to_string(),
-            ProposalsCoverage::PENDING => "Proposal check has not completed".to_string(),
-        }
-    }
-
-    pub fn get_output(&self) -> String {
-        let mut msg = String::new();
-
-        if !self.related_proposals.is_empty() {
-            msg.push_str(&self.get_msg());
-            msg.push('\n');
-            msg.push_str(&self.get_table());
-        } else {
-            msg.push_str("Your proposals task did not return any approved proposals associated with these changes.");
-            msg.push('\n');
-        }
-
-        if let Some(url) = &self.target_url {
-            msg.push_str("View proposal check details at: ");
-            msg.push_str(&Style::Link.paint(url));
-        }
-
-        msg
-    }
-
-    pub fn get_json(&self) -> Value {
-        json!(self)
-    }
+    /// Whether the change had more diffs than Studio allows for a proposals
+    /// check, in which case Studio doesn't report the individual diffs.
+    /// `None` for checks run before Studio reported this.
+    pub has_exceeded_max_diffs: Option<bool>,
+    /// Whether someone overrode this task's result in Studio. Studio reports
+    /// an override only here.
+    pub overridden: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Eq, PartialEq)]
@@ -411,108 +284,79 @@ pub struct CustomCheckResponse {
     pub violations: Vec<Violation>,
 }
 
-impl CustomCheckResponse {
-    pub fn get_table(&self) -> String {
-        let mut table = Table::new();
-        table.load_style(UTF8_FULL);
+/// The result of a single contract variant's downstream check, as part of a
+/// `graph check`/`subgraph check`'s downstream check task.
+#[derive(Debug, Serialize, Clone, Eq, PartialEq)]
+pub struct DownstreamVariantCheckResult {
+    pub graph_id: String,
+    pub variant_name: String,
+    pub blocking: bool,
+    pub fails_upstream_workflow: Option<bool>,
+    pub status: CheckTaskStatus,
+}
 
-        table.set_header(
-            vec!["Level", "Rule", "Line", "Message"]
-                .into_iter()
-                .map(|s| Cell::new(s).set_alignment(Center).add_attribute(Bold)),
-        );
-
-        for violation in &self.violations {
-            let coordinate = match &violation.start_line {
-                Some(message) => message.to_string(),
-                None => "".to_string(),
-            };
-            table.add_row(vec![
-                &violation.level,
-                &violation.rule,
-                &coordinate,
-                &violation.message,
-            ]);
-        }
-
-        table.to_string()
-    }
-
-    pub fn get_output(&self) -> String {
-        let mut msg = String::new();
-
-        let violation_msg = match self.violations.len() {
-            0 => "no violations".to_string(),
-            1 => "1 violation".to_string(),
-            _ => format!("{} violations", self.violations.len()),
-        };
-
-        if !self.violations.is_empty() {
-            msg.push_str(&format!("Resulted in {violation_msg}."));
-            msg.push('\n');
-            msg.push_str(&self.get_table());
-        } else {
-            msg.push_str("No custom check violations found.");
-            msg.push('\n');
-        }
-
-        if let Some(url) = &self.target_url {
-            msg.push_str("View custom check details at: ");
-            msg.push_str(&hyperlink(url.as_str()));
-        }
-
-        msg
-    }
-
-    pub fn get_json(&self) -> Value {
-        json!(self)
+impl DownstreamVariantCheckResult {
+    /// Whether this variant's downstream check failure should block the
+    /// upstream check, either because Studio says it does directly, or
+    /// because it's a blocking variant whose own workflow failed.
+    pub fn is_blocking_failure(&self) -> bool {
+        self.fails_upstream_workflow.unwrap_or(false)
+            || (self.blocking && self.status == CheckTaskStatus::FAILED)
     }
 }
 
+/// Production code should construct this via [`DownstreamCheckResponse::new`], not a
+/// struct literal, so `task_status` picks up the blocking-failure escalation -- a
+/// bare literal silently skips it, since all three fields are `pub` for test call
+/// sites that need to build specific (including deliberately non-escalated) expected
+/// values. `graph check` goes through `new`; `subgraph check` does not yet (its own
+/// escalation is intentionally a separate, not-yet-started follow-up).
 #[derive(Debug, Serialize, Clone, Eq, PartialEq)]
 pub struct DownstreamCheckResponse {
     pub task_status: CheckTaskStatus,
     pub target_url: Option<String>,
-    pub blocking_variants: Vec<String>,
+    pub variants: Vec<DownstreamVariantCheckResult>,
 }
 
 impl DownstreamCheckResponse {
-    pub fn get_msg(&self) -> String {
-        let variants = self.blocking_variants.join(",");
-        let plural_this = match self.blocking_variants.len() {
-            1 => "this",
-            _ => "these",
+    /// Builds a downstream check response, escalating `task_status` to
+    /// `FAILED` when a blocking downstream contract workflow has actually
+    /// failed even if the task's own aggregate status hasn't caught up yet.
+    pub fn new(
+        variants: Vec<DownstreamVariantCheckResult>,
+        task_status: CheckTaskStatus,
+        target_url: Option<String>,
+    ) -> Self {
+        let task_status = if variants
+            .iter()
+            .any(DownstreamVariantCheckResult::is_blocking_failure)
+        {
+            CheckTaskStatus::FAILED
+        } else {
+            task_status
         };
-        let plural = match self.blocking_variants.len() {
-            1 => "",
-            _ => "s",
-        };
-        format!(
-            "The downstream check task has encountered check failures for at least {} blocking downstream variant{}: {}.",
-            plural_this,
-            plural,
-            Style::Variant.paint(variants),
-        )
+        DownstreamCheckResponse {
+            task_status,
+            target_url,
+            variants,
+        }
     }
 
-    pub fn get_output(&self) -> String {
-        let mut msg = String::new();
-
-        if !self.blocking_variants.is_empty() {
-            msg.push_str(&self.get_msg());
-            msg.push('\n');
-        }
-
-        if let Some(url) = &self.target_url {
-            msg.push_str("View downstream check details at: ");
-            msg.push_str(&hyperlink(url.as_str()));
-        }
-
-        msg
+    /// Records this response's status, which may have been escalated past the one Studio gave
+    /// the task, on the downstream task's summary, so the two never disagree.
+    pub(crate) fn apply_status_to(&self, task_summaries: &mut [CheckTaskSummary]) {
+        task_summaries
+            .iter_mut()
+            .filter(|summary| summary.kind == CheckTaskKind::Downstream)
+            .for_each(|summary| summary.status = self.task_status.clone());
     }
 
-    pub fn get_json(&self) -> Value {
-        json!(self)
+    /// Whether any contract variant's downstream check failure should block
+    /// the upstream check.
+    pub fn has_blocking_failure(&self) -> bool {
+        self.variants
+            .iter()
+            .any(DownstreamVariantCheckResult::is_blocking_failure)
     }
 }
 
@@ -627,5 +471,61 @@ impl Display for Period {
             Period::Past(seconds) => (-seconds).to_string(),
         };
         write!(f, "{period}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use speculoos::prelude::*;
+
+    use super::*;
+
+    /// Every task's status is reported, alongside the per-task results, including a task with
+    /// no result and one whose results Rover doesn't query.
+    #[test]
+    fn json_reports_the_status_of_every_task() {
+        let response = CheckWorkflowResponse {
+            default_target_url: "https://studio.example/checks".to_string(),
+            maybe_core_schema_modified: Some(false),
+            maybe_core_schema_status: Some(CheckTaskStatus::FAILED),
+            maybe_api_schema_modified: None,
+            maybe_operations_response: None,
+            maybe_lint_response: None,
+            maybe_proposals_response: None,
+            maybe_custom_response: None,
+            maybe_downstream_response: None,
+            task_summaries: vec![
+                CheckTaskSummary {
+                    kind: CheckTaskKind::Build,
+                    status: CheckTaskStatus::FAILED,
+                    target_url: Some("https://studio.example/checks/build".to_string()),
+                },
+                CheckTaskSummary {
+                    kind: CheckTaskKind::ContractFilter,
+                    status: CheckTaskStatus::BLOCKED,
+                    target_url: None,
+                },
+                CheckTaskSummary {
+                    kind: CheckTaskKind::Operations,
+                    status: CheckTaskStatus::BLOCKED,
+                    target_url: None,
+                },
+            ],
+        };
+
+        assert_that!(response.get_json()).is_equal_to(json!({
+            "core_schema_modified": false,
+            "tasks": {},
+            "task_statuses": [
+                {
+                    "task": "build",
+                    "status": "FAILED",
+                    "target_url": "https://studio.example/checks/build"
+                },
+                { "task": "contract_filter", "status": "BLOCKED", "target_url": null },
+                { "task": "operations", "status": "BLOCKED", "target_url": null }
+            ]
+        }));
     }
 }

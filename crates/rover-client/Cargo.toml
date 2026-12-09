@@ -22,11 +22,10 @@ bytes = { workspace = true }
 http-body-util = { workspace = true }
 buildstructor = { workspace = true }
 chrono = { workspace = true, features = ["serde"] }
-comfy-table = { workspace = true, features = ["custom_styling"]}
 derive-getters = { workspace = true }
 futures = { workspace = true }
-git-url-parse = { workspace = true }
 git2 = { workspace = true }
+gix-url = { workspace = true }
 graphql_client = { workspace = true }
 houston = { workspace = true }
 http = { workspace = true }
@@ -41,7 +40,9 @@ reqwest = { workspace = true, features = [
     "rustls",
     "socks",
 ] }
+parking_lot = { workspace = true }
 rover-graphql = { workspace = true }
+rover-auth = { workspace = true }
 rover-http = { workspace = true }
 rover-std = { workspace = true }
 rover-studio = { workspace = true }
@@ -60,12 +61,6 @@ url = { workspace = true }
 anyhow = { workspace = true }
 camino = { workspace = true }
 rover-std = { workspace = true }
-serde_json = { workspace = true }
-reqwest = { workspace = true, features = [
-    "json",
-    "blocking",
-    "rustls",
-] }
 
 [dev-dependencies]
 bytes = { workspace = true }
@@ -73,13 +68,17 @@ indoc = { workspace = true }
 mockall = { workspace = true }
 httpmock = { workspace = true }
 pretty_assertions = { workspace = true }
+tempfile = { workspace = true }
 rstest = { workspace = true }
+rover-auth = { workspace = true, features = ["testing"] }
+rover-http = { workspace = true, features = ["test"] }
 rover-tower = { workspace = true, features = ["test"] }
 speculoos = { workspace = true }
 strip-ansi-escapes = { workspace = true }
 temp-env = "0.3"
 tower-test = { workspace = true }
 tokio-test = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["fmt"] }
 tracing-test = { workspace = true }
 
 [lints]

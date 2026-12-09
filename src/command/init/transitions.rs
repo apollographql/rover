@@ -1,13 +1,16 @@
-use std::{collections::HashMap, env, fs::read_dir, path::PathBuf};
+use std::{collections::HashMap, env, fs::read_dir, io::IsTerminal, path::PathBuf};
 
 use anyhow::anyhow;
 use camino::Utf8PathBuf;
-use houston::Profile;
+use houston::{ApiKeyActor, CredentialOrigin, Profile};
 use rover_client::{
     RoverClientError,
-    operations::init::{create_graph::*, memberships},
+    operations::{
+        config::who_am_i,
+        init::{create_graph::*, memberships},
+    },
 };
-use rover_std::{Spinner, Style, errln};
+use rover_std::{Spinner, Style, errln, successln};
 use rover_studio::types::GraphRef;
 
 use crate::{
@@ -71,12 +74,22 @@ impl UserAuthenticated {
                 Ok(Welcome::new())
             }
             Err(_) => {
+                // The prompt would fail on its own, with a system error that says nothing
+                // useful about what to do instead.
+                if !std::io::stdin().is_terminal() {
+                    return Err(auth_error_to_rover_error(
+                        AuthenticationError::NotInteractive,
+                    ));
+                }
                 match ProjectAuthenticationOpt::default().prompt_for_api_key(client_config, profile)
                 {
                     Ok(_) => {
                         // Try to authenticate again with the new credentials
                         match client_config.get_authenticated_client(profile) {
-                            Ok(_) => Ok(Welcome::new()),
+                            Ok(client) => {
+                                confirm_pasted_key(&client, client_config, profile).await?;
+                                Ok(Welcome::new())
+                            }
                             Err(_) => Err(auth_error_to_rover_error(
                                 AuthenticationError::SecondChanceAuthFailure,
                             )),
@@ -93,13 +106,62 @@ impl UserAuthenticated {
         client_config: &StudioClientConfig,
         profile: &ProfileOpt,
     ) -> RoverResult<bool> {
-        let credential = Profile::get_credential(&profile.profile_name, &client_config.config)?;
-        if credential.api_key.starts_with("user:") {
-            return Ok(true);
-        }
+        let credential =
+            Profile::new(&profile.profile_name, &client_config.config).get_credential()?;
 
-        Ok(false)
+        Ok(is_user_credential(&credential))
     }
+}
+
+/// Whether `credential` belongs to a person, as `rover init` needs (it asks for the
+/// organizations that person belongs to).
+///
+/// A `rover auth login` credential is an OAuth token, which has no key shape to check
+/// (`api_key()` is `None` for it) and is always a person's. A client-credentials token is a
+/// service account's, and isn't.
+pub(crate) fn is_user_credential(credential: &houston::Credential) -> bool {
+    match credential.api_key() {
+        Some(key) => matches!(key, Ok(key) if key.actor() == ApiKeyActor::User),
+        None => matches!(
+            credential.origin,
+            CredentialOrigin::OauthAuthorizationPkce(_)
+        ),
+    }
+}
+
+/// Asks the registry whether the key just pasted and saved works, and takes it back out of the
+/// profile if the registry refuses it, so a bad paste isn't left stored for every later command
+/// to trip over. Any other failure (the network, say) says nothing about the key, so it stays.
+async fn confirm_pasted_key(
+    client: &rover_client::blocking::StudioClient,
+    client_config: &StudioClientConfig,
+    profile: &ProfileOpt,
+) -> RoverResult<()> {
+    match who_am_i::run(client).await {
+        Ok(_) => {
+            successln!("Successfully saved your API key.");
+            Ok(())
+        }
+        Err(RoverClientError::InvalidKey | RoverClientError::MalformedKey) => {
+            discard_pasted_key(client_config, profile)
+        }
+        Err(RoverClientError::GraphQl { msg }) if msg.contains("Unauthorized") => {
+            discard_pasted_key(client_config, profile)
+        }
+        Err(other) => Err(other.into()),
+    }
+}
+
+/// Removes the pasted key from the profile and reports that the registry refused it.
+fn discard_pasted_key(client_config: &StudioClientConfig, profile: &ProfileOpt) -> RoverResult<()> {
+    Profile::new(&profile.profile_name, &client_config.config)
+        .set_api_key("")
+        .map_err(|e| auth_error_to_rover_error(AuthenticationError::SystemError(e.to_string())))?;
+    Err(auth_error_to_rover_error(
+        AuthenticationError::AuthenticationFailed(
+            "the registry did not recognize the pasted API key".to_string(),
+        ),
+    ))
 }
 
 /// PROMPT UX:
@@ -498,6 +560,21 @@ impl CreationConfirmed {
 }
 
 impl ProjectCreated {
+    /// Builds the "GraphOS credentials" section of the MCP success output.
+    /// The API key is shown masked, with a pointer to `.env` where it is saved.
+    pub(crate) fn mcp_credentials_section(&self) -> String {
+        use rover_std::Style;
+
+        format!(
+            "{}\n   • {}: {}\n   • {}: {}",
+            Style::Heading.paint("GraphOS credentials for your graph"),
+            Style::GraphRef.paint("APOLLO_GRAPH_REF"),
+            self.graph_ref,
+            Style::Command.paint("APOLLO_KEY"),
+            api_key_saved_line(&self.api_key)
+        )
+    }
+
     fn display_mcp_success(&self) {
         use rover_std::Style;
 
@@ -527,20 +604,7 @@ impl ProjectCreated {
         println!("   • GraphOS Organization: {}", self.config.organization);
         println!();
 
-        println!(
-            "{}",
-            Style::Heading.paint("GraphOS credentials for your graph")
-        );
-        println!(
-            "   • {}: {}",
-            Style::GraphRef.paint("APOLLO_GRAPH_REF"),
-            self.graph_ref
-        );
-        println!(
-            "   • {}: {} (This is your graph's API key)",
-            Style::Command.paint("APOLLO_KEY"),
-            self.api_key
-        );
+        println!("{}", self.mcp_credentials_section());
         println!();
 
         // Next Steps section
@@ -557,7 +621,7 @@ impl ProjectCreated {
         );
         println!(
             "   MCP endpoint: {}",
-            Style::Link.paint("http://127.0.0.1:5050/mcp")
+            Style::Link.paint(mcp_local_endpoint())
         );
         println!();
         println!(
@@ -616,11 +680,7 @@ impl ProjectCreated {
             )
         );
         println!();
-        println!(
-            "   → API: {} | MCP: {}",
-            Style::Link.paint("http://localhost:4000"),
-            Style::Link.paint("http://localhost:5050")
-        );
+        println!("   {}", mcp_local_urls_line());
         println!();
 
         println!("3. Try it out in Claude:");
@@ -969,18 +1029,9 @@ impl MCPGraphIdConfirmed {
         println!();
         println!("{}", Style::File.paint("What this template gives you"));
 
-        // Customize message based on data source type
-        match self.data_source_type {
-            MCPDataSourceType::ExternalAPIs => {
-                println!("- Example GraphQL schema and REST connectors");
-                println!("- Pre-configured MCP server with Docker setup");
-                println!("- Sample tools showing how to make APIs AI-callable");
-            }
-            MCPDataSourceType::GraphQLAPI => {
-                println!("- Example GraphQL schema and GraphQL connectors");
-                println!("- Pre-configured MCP server with Docker setup");
-                println!("- Sample tools showing how to make GraphQL APIs AI-callable");
-            }
+        // Describe the template that was actually composed (connectors or TypeScript)
+        for line in mcp_template_highlights(&self.composed_template.base_template) {
+            println!("- {line}");
         }
         println!();
 
@@ -1023,12 +1074,7 @@ impl MCPCreationConfirmed {
 
     /// Process template placeholders in any file content (for MCP projects)
     /// Handles both ${} and {{}} placeholder formats for comprehensive compatibility
-    pub fn process_template_placeholders(
-        &self,
-        content: &str,
-        api_key: &str,
-        graph_ref: &GraphRef,
-    ) -> String {
+    pub fn process_template_placeholders(&self, content: &str, graph_ref: &GraphRef) -> String {
         use crate::command::init::helpers::{
             MCPTemplateContext, process_mcp_template_placeholders,
         };
@@ -1044,7 +1090,6 @@ impl MCPCreationConfirmed {
             graph_name: &project_name, // graph_name same as project_name for new projects
             variant_name: "current",
             organization_name: &organization,
-            api_key,
             graph_ref,
             mcp_server_binary: None,
             mcp_config_path: None,
@@ -1052,6 +1097,31 @@ impl MCPCreationConfirmed {
         };
 
         process_mcp_template_placeholders(content, &ctx)
+    }
+
+    /// Fills placeholders in every merged template file and returns the files to write.
+    /// `.env.template` is written as `.env`, and it is the only file that receives the API key.
+    pub fn hydrate_merged_files(
+        &self,
+        api_key: &str,
+        graph_ref: &GraphRef,
+    ) -> HashMap<Utf8PathBuf, Vec<u8>> {
+        use crate::command::init::helpers::{env_output_path, hydrate_env_api_key};
+
+        let mut processed_files = HashMap::new();
+        for (file_path, content) in &self.composed_template.merged_files {
+            let content_str = String::from_utf8_lossy(content);
+            let processed_content = self.process_template_placeholders(&content_str, graph_ref);
+
+            // Handle .env.template → .env renaming for MCP projects
+            let (final_path, processed_content) = match env_output_path(file_path) {
+                Some(env_path) => (env_path, hydrate_env_api_key(&processed_content, api_key)),
+                None => (file_path.clone(), processed_content),
+            };
+
+            processed_files.insert(final_path, processed_content.into_bytes());
+        }
+        processed_files
     }
 
     pub async fn create_project(
@@ -1147,21 +1217,7 @@ impl MCPCreationConfirmed {
         .expect("graph ref should be valid");
 
         // Process ALL template placeholders in merged files (including add-MCP files)
-        let mut processed_files = HashMap::new();
-        for (file_path, content) in &self.composed_template.merged_files {
-            let content_str = String::from_utf8_lossy(content);
-            let processed_content =
-                self.process_template_placeholders(&content_str, &api_key, &graph_ref);
-
-            // Handle .env.template → .env renaming for MCP projects
-            let final_path = if file_path.as_str().ends_with(".env.template") {
-                Utf8PathBuf::from(file_path.as_str().replace(".env.template", ".env"))
-            } else {
-                file_path.clone()
-            };
-
-            processed_files.insert(final_path, processed_content.into_bytes());
-        }
+        let processed_files = self.hydrate_merged_files(&api_key, &graph_ref);
 
         // Create a temporary SelectedTemplateState with processed files
         let selected_template = SelectedTemplateState {

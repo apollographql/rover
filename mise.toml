@@ -2,16 +2,28 @@
 idiomatic_version_file_enable_tools = ["rust"]
 
 [tools]
+# Installed first so the `cargo:` tools below are fetched as prebuilt binaries
+# (mise's `cargo.binstall` setting) instead of compiled from source, which took
+# 5-13 minutes in every CI job that sets up mise.
+"aqua:cargo-bins/cargo-binstall" = "1.29.0"
 "cargo:lychee" = "0.24.2"
-node = "24.19.0"
-"npm:npm" = "12.0.2"
+node = "26.14.0"
+"npm:npm" = "12.2.3"
 "cargo:cargo-deny" = "0.20"
-"cargo:graphql_client_cli" = "0.16.0"
-"cargo:cargo-npm" = "0.1.4"
+"cargo:graphql_client_cli" = "0.16.1"
+"cargo:cargo-npm" = "0.1.5"
 
 [tasks.check]
 description = "Run the same checks as CI"
 depends = ["clippy", "format-check", "test"]
+
+[tasks.add-changeset]
+description = "Add a changeset describing a user-visible change (see .changeset/README.md)"
+run = "cargo xtask changeset add"
+
+[tasks.check-changeset]
+description = "Check the changesets this branch adds (usage: mise run check-changeset -- --base <branch>)"
+run = "cargo xtask changeset check"
 
 [tasks.prep]
 description = "Prepare a release: regenerate template schemas/queries and bump the npm installer version"
@@ -24,7 +36,7 @@ run = "cargo +nightly fmt --all -- --check"
 run = "cargo clippy --locked --workspace --all-features --all-targets"
 
 [tasks.test]
-run = "cargo test --locked --workspace --exclude regressions --features oauth"
+run = "cargo test --locked --workspace --exclude regressions"
 
 [tasks.generate-npm]
 description = "Generate npm packages via cargo-npm and patch the shim"

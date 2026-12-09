@@ -2,6 +2,8 @@ query SubgraphCheckWorkflowQuery($workflowId: ID!, $graphId: ID!) {
   graph(id: $graphId) {
     checkWorkflow(id: $workflowId) {
       status
+      baseApiSchemaHash
+      proposedApiSchemaHash
       tasks {
         __typename
         status
@@ -84,6 +86,7 @@ query SubgraphCheckWorkflowQuery($workflowId: ID!, $graphId: ID!) {
         }
         ... on ProposalsCheckTask {
           didOverrideProposalsCheckTask
+          hasExceededMaxDiffs
           proposalCoverage
           relatedProposalResults {
             statusAtCheck
@@ -96,7 +99,12 @@ query SubgraphCheckWorkflowQuery($workflowId: ID!, $graphId: ID!) {
         ... on DownstreamCheckTask {
           results {
             __typename
+            blocking
+            downstreamGraphID
             downstreamVariantName
+            downstreamWorkflow {
+              status
+            }
             failsUpstreamWorkflow
           }
         }

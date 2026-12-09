@@ -19,7 +19,7 @@ jobs:
     name: "Calculate Correct Version Ranges"
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     outputs:
       router_versions: ${{ steps.router-versions.outputs.router_versions }}
       supergraph_versions: ${{ steps.supergraph-versions.outputs.supergraph_versions }}
@@ -50,6 +50,72 @@ jobs:
       router-versions: '${{ needs.calculate_correct_version_ranges.outputs.router_versions }}'
     secrets: inherit
 
+  # The client-credential pair lifecycle needs an org admin's GraphOS key. A
+  # pull request's code runs before anyone has reviewed it, so it never gets
+  # the key: it lives only in the `e2e-org-admin` environment, which serves
+  # only `main` and merge queue branches. Everything in the merge queue has
+  # been approved by a reviewer first, Renovate's updates included, since
+  # they no longer merge on their own.
+  client_credential_pairs:
+    name: "Client-credential pair lifecycle"
+    needs: [changes, run-smokes]
+    if: >-
+      ${{
+        github.event_name != 'pull_request'
+        && needs.changes.outputs.code == 'true'
+      }}
+    runs-on: ubuntu-latest
+    environment: e2e-org-admin
+    timeout-minutes: 15
+    steps:
+      - name: Require the org admin credentials
+        env:
+          APOLLO_KEY_ROVER_E2E_ORG_ADMIN: ${{ secrets.APOLLO_KEY_ROVER_E2E_ORG_ADMIN }}
+          ROVER_E2E_ORG_ID: ${{ vars.ROVER_E2E_ORG_ID }}
+        run: |
+          if [ -z "$APOLLO_KEY_ROVER_E2E_ORG_ADMIN" ] || [ -z "$ROVER_E2E_ORG_ID" ]; then
+            echo '::error::APOLLO_KEY_ROVER_E2E_ORG_ADMIN or ROVER_E2E_ORG_ID is empty in the e2e-org-admin environment.'
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        name: "Download the Linux x86_64 binaries the smoke tests built"
+        with:
+          name: x86_64-unknown-linux-gnu
+          path: x86_64-unknown-linux-gnu
+
+      # The same layout the smoke tests set up. The binary was compiled in a
+      # container whose workspace is /__w/rover/rover.
+      - name: Prepare the binaries
+        run: |
+          chmod -R +x ./x86_64-unknown-linux-gnu
+          mkdir -p target/x86_64-unknown-linux-gnu/debug
+          cp -r ./x86_64-unknown-linux-gnu/* target/x86_64-unknown-linux-gnu/debug/
+          sudo mkdir -p /__w/rover
+          sudo ln -s "$GITHUB_WORKSPACE" /__w/rover/rover
+
+      - name: Run the client-credential pair lifecycle
+        env:
+          APOLLO_CONFIG_HOME: ${{ runner.temp }}/rover-empty-config-home
+          APOLLO_ELV2_LICENSE: accept
+          CARGO_BIN_EXE_rover: ${{ github.workspace }}/x86_64-unknown-linux-gnu/rover
+          CARGO_MANIFEST_DIR: ${{ github.workspace }}
+          APOLLO_KEY_ROVER_E2E_ORG_ADMIN: ${{ secrets.APOLLO_KEY_ROVER_E2E_ORG_ADMIN }}
+          ROVER_E2E_ORG_ID: ${{ vars.ROVER_E2E_ORG_ID }}
+          ROVER_E2E_GRAPH_ID: ${{ vars.ROVER_E2E_GRAPH_ID }}
+        run: |
+          E2E_BINARY=$(find ./x86_64-unknown-linux-gnu/deps -type f ! -name "*.*" -and -name "e2e-*")
+          if [ -z "$E2E_BINARY" ] || [ "$(printf '%s\n' "$E2E_BINARY" | wc -l)" -ne 1 ]; then
+            echo '::error::Expected exactly one e2e test binary in the build artifact.'
+            exit 1
+          fi
+          "$E2E_BINARY" --ignored --exact --nocapture \
+            e2e::api_key::pairs::e2e_test_rover_api_key_client_credentials_lifecycle
+
   # The single context branch protection requires from this workflow, replacing
   # `Run Tests / Final Results`. That inner job still guards the smoke matrix
   # itself; this one exists so the whole workflow can be skipped for a
@@ -57,7 +123,7 @@ jobs:
   smoke_tests_complete:
     name: Smoke Tests Complete
     if: always()
-    needs: [changes, calculate_correct_version_ranges, run-smokes]
+    needs: [changes, calculate_correct_version_ranges, run-smokes, client_credential_pairs]
     runs-on: ubuntu-latest
     steps:
       # See the equivalent step in checks.yml: without this, a broken `code`
@@ -91,6 +157,7 @@ jobs:
             needs.changes.outputs.code == 'true' && (
                  needs.calculate_correct_version_ranges.result == 'skipped'
               || needs['run-smokes'].result == 'skipped'
+              || (github.event_name != 'pull_request' && needs.client_credential_pairs.result == 'skipped')
             )
           }}
         run: |

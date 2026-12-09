@@ -1,18 +1,21 @@
 mod sensitive;
-
-use std::fmt;
+mod settings;
 
 use camino::Utf8PathBuf as PathBuf;
 use rover_std::Fs;
+pub use sensitive::OauthGrantType;
 use sensitive::Sensitive;
-use serde::{Deserialize, Serialize};
 
-use crate::{Config, HoustonProblem};
+use crate::{ApiKey, Config, HoustonProblem, MalformedApiKey};
 
-/// Collects configuration related to a profile.
-#[derive(Debug, Serialize, Deserialize)]
+/// A handle to a named profile in a given [`Config`]'s home directory.
+/// `name` and `config` together identify the profile every method here
+/// acts on, so they're carried once on construction rather than repeated
+/// as parameters on every call.
+#[derive(Debug, Clone)]
 pub struct Profile {
-    sensitive: Sensitive,
+    name: String,
+    config: Config,
 }
 
 /// Represents all possible options in loading configuration
@@ -40,6 +43,27 @@ pub struct Credential {
     /// Unix timestamp at which an OAuth access token expires. Always `None`
     /// unless `origin` is [`CredentialOrigin::OauthAuthorizationPkce`].
     pub expires_at: Option<i64>,
+}
+
+impl Credential {
+    /// This credential's API key, parsed, or `None` when it authenticates with an OAuth access
+    /// token instead. An OAuth token has no key shape to speak of, and its format isn't
+    /// something the user can act on.
+    pub fn api_key(&self) -> Option<Result<ApiKey<'_>, MalformedApiKey>> {
+        match self.origin {
+            CredentialOrigin::OauthAuthorizationPkce(_)
+            | CredentialOrigin::OauthClientCredentials => None,
+            CredentialOrigin::EnvVar | CredentialOrigin::ConfigFile(_) => {
+                Some(ApiKey::try_from(self.api_key.as_str()))
+            }
+        }
+    }
+
+    /// Whether this credential is an API key that doesn't match the shape the registry
+    /// documents, and so could not have been accepted whatever else is wrong.
+    pub fn has_malformed_api_key(&self) -> bool {
+        matches!(self.api_key(), Some(Err(MalformedApiKey)))
+    }
 }
 
 /// A profile's stored OAuth session (both tokens), as opposed to
@@ -72,6 +96,22 @@ pub enum CredentialOrigin {
 }
 
 impl Profile {
+    /// Builds a handle to the profile named `name` in `config`'s home
+    /// directory. Constructing a handle does no I/O and doesn't require the
+    /// profile to already exist - it's just the name/config pair every
+    /// other method needs.
+    pub fn new(name: impl Into<String>, config: &Config) -> Self {
+        Self {
+            name: name.into(),
+            config: config.clone(),
+        }
+    }
+
+    /// The profile's name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     fn base_dir(config: &Config) -> PathBuf {
         config.home.join("profiles")
     }
@@ -81,29 +121,29 @@ impl Profile {
     }
 
     /// Writes an api_key to the filesystem (`$APOLLO_CONFIG_HOME/profiles/<profile_name>/.sensitive`).
-    pub fn set_api_key(name: &str, config: &Config, api_key: &str) -> Result<(), HoustonProblem> {
+    pub fn set_api_key(&self, api_key: &str) -> Result<(), HoustonProblem> {
         let data = ProfileData {
             api_key: Some(api_key.to_string()),
         };
-        Profile::save(name, config, data)?;
-        Ok(())
+        self.save(data)
     }
 
     /// Writes an OAuth token, obtained via `rover auth login`, to the secret store.
     /// Overwrites any credential (API key or OAuth) previously stored for this profile.
     pub fn set_oauth_tokens(
-        name: &str,
-        config: &Config,
+        &self,
         access_token: String,
         refresh_token: Option<String>,
         expires_at: Option<i64>,
+        grant_type: OauthGrantType,
     ) -> Result<(), HoustonProblem> {
         Sensitive::OAuth {
             access_token,
             refresh_token,
             expires_at,
+            grant_type: Some(grant_type),
         }
-        .save(name, config)
+        .save(&self.name, &self.config)
     }
 
     /// Returns the profile's stored OAuth session, or `None` if the profile's
@@ -115,13 +155,10 @@ impl Profile {
     /// `config.override_api_key` (the `APOLLO_KEY` env var) — logout always
     /// acts on the profile's own stored credential, regardless of any
     /// runtime override.
-    pub fn get_oauth_session(
-        name: &str,
-        config: &Config,
-    ) -> Result<Option<OAuthSession>, HoustonProblem> {
+    pub fn get_oauth_session(&self) -> Result<Option<OAuthSession>, HoustonProblem> {
         let opts = LoadOpts { sensitive: true };
-        let profile = Profile::load(name, config, opts)?;
-        Ok(match profile.sensitive {
+        let sensitive = self.load(opts)?;
+        Ok(match sensitive {
             Sensitive::OAuth {
                 access_token,
                 refresh_token,
@@ -134,6 +171,23 @@ impl Profile {
         })
     }
 
+    /// Returns the grant type recorded for the profile's stored OAuth login, or `None` if
+    /// either the stored credential isn't OAuth, or it's an OAuth login stored by a Rover
+    /// version that didn't record grant type yet ("unknown", not an error - spec `rover-431`
+    /// FR33). Used by `rover auth whoami` to report it; like [`Profile::get_oauth_session`],
+    /// this reads the profile's own stored credential directly rather than consulting
+    /// `config.override_api_key`/`override_client_credentials_token`, since a caller only
+    /// asks this after already knowing (via `CredentialOrigin`) that the active credential is
+    /// this profile's stored OAuth login.
+    pub fn oauth_grant_type(&self) -> Result<Option<OauthGrantType>, HoustonProblem> {
+        let opts = LoadOpts { sensitive: true };
+        let sensitive = self.load(opts)?;
+        Ok(match sensitive {
+            Sensitive::OAuth { grant_type, .. } => grant_type,
+            Sensitive::ApiKey { .. } => None,
+        })
+    }
+
     /// Returns a credential for interacting with Apollo services.
     ///
     /// Checks for the presence of an `APOLLO_KEY` env var, and returns its value
@@ -142,12 +196,10 @@ impl Profile {
     /// looks for a credential on the file system: an OAuth token from `rover auth
     /// login`, or a legacy pasted-in API key from `rover config auth` — whichever
     /// is currently stored for the profile.
-    ///
-    /// Takes an optional `profile` argument. Defaults to `"default"`.
-    pub fn get_credential(name: &str, config: &Config) -> Result<Credential, HoustonProblem> {
+    pub fn get_credential(&self) -> Result<Credential, HoustonProblem> {
         let credential = match (
-            &config.override_api_key,
-            &config.override_client_credentials_token,
+            &self.config.override_api_key,
+            &self.config.override_client_credentials_token,
         ) {
             (Some(api_key), _) => Credential {
                 api_key: api_key.to_string(),
@@ -160,21 +212,26 @@ impl Profile {
                 expires_at: None,
             },
             (None, None) => {
+                // A known profile (it has an index directory - e.g. from
+                // `rover config set`) with no credential in either the
+                // secret store or the legacy file gets its own message
+                // (FR37, via `Sensitive::load`) instead of a generic load
+                // failure.
                 let opts = LoadOpts { sensitive: true };
-                let profile = Profile::load(name, config, opts)?;
-                match profile.sensitive {
+                let sensitive = self.load(opts)?;
+                match sensitive {
                     Sensitive::OAuth {
                         access_token,
                         expires_at,
                         ..
                     } => Credential {
                         api_key: access_token,
-                        origin: CredentialOrigin::OauthAuthorizationPkce(name.to_string()),
+                        origin: CredentialOrigin::OauthAuthorizationPkce(self.name.clone()),
                         expires_at,
                     },
                     Sensitive::ApiKey { api_key } => Credential {
                         api_key,
-                        origin: CredentialOrigin::ConfigFile(name.to_string()),
+                        origin: CredentialOrigin::ConfigFile(self.name.clone()),
                         expires_at: None,
                     },
                 }
@@ -186,52 +243,56 @@ impl Profile {
         Ok(credential)
     }
 
-    /// Saves configuration options for a specific profile to the file system,
+    /// Saves configuration options for this profile to the file system,
     /// splitting sensitive information into a separate file.
-    pub fn save(name: &str, config: &Config, data: ProfileData) -> Result<(), HoustonProblem> {
+    fn save(&self, data: ProfileData) -> Result<(), HoustonProblem> {
         if let Some(api_key) = data.api_key {
-            Sensitive::ApiKey { api_key }.save(name, config)?;
+            Sensitive::ApiKey { api_key }.save(&self.name, &self.config)?;
         }
         Ok(())
     }
 
-    /// Loads and deserializes configuration from the file system for a
-    /// specific profile.
-    fn load(
-        profile_name: &str,
-        config: &Config,
-        opts: LoadOpts,
-    ) -> Result<Profile, HoustonProblem> {
-        if Profile::dir(profile_name, config).exists() {
+    /// Loads and deserializes this profile's stored credential from the
+    /// file system.
+    fn load(&self, opts: LoadOpts) -> Result<Sensitive, HoustonProblem> {
+        if Profile::dir(&self.name, &self.config).exists() {
             if opts.sensitive {
                 let stderr = rover_print::print::stderr::default();
-                let sensitive = Sensitive::load(profile_name, config, &stderr)?;
-                return Ok(Profile { sensitive });
+                return Sensitive::load(&self.name, &self.config, &stderr);
             }
-            Err(HoustonProblem::NoNonSensitiveConfigFound(
-                profile_name.to_string(),
-            ))
+            Err(HoustonProblem::NoNonSensitiveConfigFound(self.name.clone()))
         } else {
-            let profiles_base_dir = Profile::base_dir(config);
+            let profiles_base_dir = Profile::base_dir(&self.config);
             let mut base_dir_contents = Fs::get_dir_entries(profiles_base_dir)
                 .map_err(|_| HoustonProblem::NoConfigProfiles)?;
             if base_dir_contents.next().is_none() {
                 return Err(HoustonProblem::NoConfigProfiles);
             }
-            Err(HoustonProblem::ProfileNotFound(profile_name.to_string()))
+            Err(HoustonProblem::ProfileNotFound(self.name.clone()))
         }
     }
 
     /// Deletes profile data from the file system and removes its credential
     /// from the secret store.
-    pub fn delete(name: &str, config: &Config) -> Result<(), HoustonProblem> {
+    pub fn delete(&self) -> Result<(), HoustonProblem> {
         // delete the credential before the index directory: if this fails, the
         // profile stays visible in `list` (and deletable again) instead of
         // silently disappearing while its secret is still orphaned.
-        delete_credential(name, config)?;
-        let dir = Profile::dir(name, config);
+        delete_credential(&self.name, &self.config)?;
+        let dir = Profile::dir(&self.name, &self.config);
         tracing::debug!(dir = ?dir);
         Fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    /// Removes the profile's credential and nothing else, so that the settings stored with
+    /// `rover config set` outlive a logout (spec FR36). A profile left with no settings has
+    /// nothing worth keeping, and is deleted outright, as it always was.
+    pub fn delete_credential(&self) -> Result<(), HoustonProblem> {
+        delete_credential(&self.name, &self.config)?;
+        if self.settings()?.is_empty() {
+            self.delete()?;
+        }
         Ok(())
     }
 
@@ -264,27 +325,26 @@ pub(crate) fn delete_credential(name: &str, config: &Config) -> Result<(), Houst
     Sensitive::delete(name, config)
 }
 
-impl fmt::Display for Profile {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.sensitive)
-    }
-}
-
-/// Masks all but the first 4 and last 4 chars of a key with a set number of *
-/// valid keys are all at least 22 chars.
-// We don't care if invalid keys
-// are printed, so we don't need to worry about strings 8 chars or less,
-// which this fn would just print back out
+/// Masks all but the first 4 and last 4 characters of a key with a fixed
+/// number of `*`, so the masked form is the same width whatever the key's
+/// length: a 2,000-character OAuth access token masks as compactly as an API
+/// key. A key of 8 characters or fewer is masked entirely, since showing its
+/// ends would show all of it; an empty key stays empty, so the mask never
+/// suggests a credential that isn't there.
 pub fn mask_key(key: &str) -> String {
-    let mut masked_key = "".to_string();
-    for (i, char) in key.chars().enumerate() {
-        if i <= 3 || i >= key.len() - 4 {
-            masked_key.push(char);
-        } else {
-            masked_key.push('*');
-        }
+    const VISIBLE: usize = 4;
+    const MASK: &str = "********";
+
+    let chars: Vec<char> = key.chars().collect();
+    if chars.is_empty() {
+        return String::new();
     }
-    masked_key
+    if chars.len() <= VISIBLE * 2 {
+        return MASK.to_string();
+    }
+    let head: String = chars[..VISIBLE].iter().collect();
+    let tail: String = chars[chars.len() - VISIBLE..].iter().collect();
+    format!("{head}{MASK}{tail}")
 }
 
 #[cfg(test)]
@@ -298,6 +358,39 @@ mod tests {
     use super::*;
     use crate::Config;
 
+    fn credential(api_key: &str, origin: CredentialOrigin) -> Credential {
+        Credential {
+            api_key: api_key.to_string(),
+            origin,
+            expires_at: None,
+        }
+    }
+
+    // The shape table lives with the parser in `api_key`; what matters here is which origins
+    // have a key to parse at all, and that the verdict is passed through.
+    #[rstest]
+    #[case::env_var(CredentialOrigin::EnvVar)]
+    #[case::config_file(CredentialOrigin::ConfigFile("default".to_string()))]
+    fn api_key_is_parsed_for_the_origins_that_carry_one(#[case] origin: CredentialOrigin) {
+        let well_formed = credential("user:my-username:secretkey", origin.clone());
+        assert_that!(well_formed.api_key().unwrap().unwrap().id()).is_equal_to("my-username");
+        assert_that!(well_formed.has_malformed_api_key()).is_false();
+
+        let malformed = credential("not-a-real-key", origin);
+        assert_that!(malformed.api_key().unwrap()).is_equal_to(Err(MalformedApiKey));
+        assert_that!(malformed.has_malformed_api_key()).is_true();
+    }
+
+    #[rstest]
+    #[case::authorization_pkce(CredentialOrigin::OauthAuthorizationPkce("default".to_string()))]
+    #[case::client_credentials(CredentialOrigin::OauthClientCredentials)]
+    fn an_oauth_access_token_has_no_api_key_to_parse(#[case] origin: CredentialOrigin) {
+        let credential = credential("an-access-token", origin);
+
+        assert_that!(credential.api_key()).is_none();
+        assert_that!(credential.has_malformed_api_key()).is_false();
+    }
+
     #[fixture]
     fn test_config(#[default(None)] override_api_key: Option<String>) -> (Config, TempDir) {
         let tmp_home = TempDir::new().unwrap();
@@ -306,49 +399,40 @@ mod tests {
         (config, tmp_home)
     }
 
+    #[rstest]
+    #[case::user_key("user:gh.foo:djru4788dhsg3657fhLOLO", "user********LOLO")]
+    #[case::long_user_key(
+        "user:veryveryveryveryveryveryveryveryveryveryveryverylong",
+        "user********long"
+    )]
+    #[case::graph_key("service:foo:djru4788dhsg3657fhLOLO", "serv********LOLO")]
+    #[case::nonsense("some nonsense", "some********ense")]
+    #[case::just_over_the_ends("123456789", "1234********6789")]
+    #[case::multibyte("ключ-апи-секрет-ок", "ключ********т-ок")]
+    fn it_masks_all_but_the_ends_with_a_fixed_width(#[case] input: &str, #[case] expected: &str) {
+        assert_that!(mask_key(input)).is_equal_to(expected.to_string());
+    }
+
+    /// An OAuth access token is a JWT of a couple of thousand characters; its masked form
+    /// must be no wider than an API key's, or `auth whoami`'s table becomes unreadable.
     #[test]
-    fn it_can_mask_user_key() {
-        let input = "user:gh.foo:djru4788dhsg3657fhLOLO";
-        assert_eq!(
-            mask_key(input),
-            "user**************************LOLO".to_string()
-        );
+    fn it_masks_a_long_access_token_compactly() {
+        let token = format!("eyJr{}Qw8A", "x".repeat(2_000));
+        assert_that!(mask_key(&token)).is_equal_to("eyJr********Qw8A".to_string());
+    }
+
+    #[rstest]
+    #[case::one_char("a")]
+    #[case::three_chars("abc")]
+    #[case::short("short")]
+    #[case::eight_chars("12345678")]
+    fn it_masks_a_key_of_eight_characters_or_fewer_entirely(#[case] input: &str) {
+        assert_that!(mask_key(input)).is_equal_to("********".to_string());
     }
 
     #[test]
-    fn it_can_mask_long_user_key() {
-        let input = "user:veryveryveryveryveryveryveryveryveryveryveryverylong";
-        assert_eq!(
-            mask_key(input),
-            "user*************************************************long".to_string()
-        );
-    }
-
-    #[test]
-    fn it_can_mask_graph_key() {
-        let input = "service:foo:djru4788dhsg3657fhLOLO";
-        assert_eq!(
-            mask_key(input),
-            "serv**************************LOLO".to_string()
-        );
-    }
-
-    #[test]
-    fn it_can_mask_nonsense() {
-        let input = "some nonsense";
-        assert_eq!(mask_key(input), "some*****ense".to_string());
-    }
-
-    #[test]
-    fn it_can_mask_nothing() {
-        let input = "";
-        assert_eq!(mask_key(input), "".to_string());
-    }
-
-    #[test]
-    fn it_can_mask_short() {
-        let input = "short";
-        assert_eq!(mask_key(input), "short".to_string());
+    fn it_leaves_an_empty_key_empty() {
+        assert_that!(mask_key("")).is_equal_to(String::new());
     }
 
     // The `APOLLO_KEY` env var must win even when a profile has a stored OAuth token.
@@ -362,17 +446,17 @@ mod tests {
         #[with(Some("env-key".to_string()))] test_config: (Config, TempDir),
     ) {
         let (config, _tmp_home) = test_config;
-        let profile = "prefers-env-over-oauth";
-        Profile::set_oauth_tokens(
-            profile,
-            &config,
-            "access-token".to_string(),
-            Some("refresh-token".to_string()),
-            Some(1_700_000_000),
-        )
-        .unwrap();
+        let profile = Profile::new("prefers-env-over-oauth", &config);
+        profile
+            .set_oauth_tokens(
+                "access-token".to_string(),
+                Some("refresh-token".to_string()),
+                Some(1_700_000_000),
+                OauthGrantType::AuthorizationCode,
+            )
+            .unwrap();
 
-        let credential = Profile::get_credential(profile, &config).unwrap();
+        let credential = profile.get_credential().unwrap();
 
         assert_that!(&credential.api_key).is_equal_to("env-key".to_string());
         assert_that!(credential.origin).is_equal_to(CredentialOrigin::EnvVar);
@@ -386,10 +470,10 @@ mod tests {
         #[with(Some("env-key".to_string()))] test_config: (Config, TempDir),
     ) {
         let (config, _tmp_home) = test_config;
-        let profile = "prefers-env-over-legacy";
-        Profile::set_api_key(profile, &config, "profile-key").unwrap();
+        let profile = Profile::new("prefers-env-over-legacy", &config);
+        profile.set_api_key("profile-key").unwrap();
 
-        let credential = Profile::get_credential(profile, &config).unwrap();
+        let credential = profile.get_credential().unwrap();
 
         assert_that!(&credential.api_key).is_equal_to("env-key".to_string());
         assert_that!(credential.origin).is_equal_to(CredentialOrigin::EnvVar);
@@ -406,10 +490,10 @@ mod tests {
     ) {
         let (mut config, _tmp_home) = test_config;
         config.override_client_credentials_token = Some("cc-token".to_string());
-        let profile = "prefers-client-credentials-over-stored-profile";
-        Profile::set_api_key(profile, &config, "profile-key").unwrap();
+        let profile = Profile::new("prefers-client-credentials-over-stored-profile", &config);
+        profile.set_api_key("profile-key").unwrap();
 
-        let credential = Profile::get_credential(profile, &config).unwrap();
+        let credential = profile.get_credential().unwrap();
 
         assert_that!(&credential.api_key).is_equal_to("cc-token".to_string());
         assert_that!(credential.origin).is_equal_to(CredentialOrigin::OauthClientCredentials);
@@ -426,8 +510,9 @@ mod tests {
         let (mut config, _tmp_home) = test_config;
         config.override_client_credentials_token = Some("cc-token".to_string());
 
-        let credential =
-            Profile::get_credential("prefers-env-over-client-credentials", &config).unwrap();
+        let credential = Profile::new("prefers-env-over-client-credentials", &config)
+            .get_credential()
+            .unwrap();
 
         assert_that!(&credential.api_key).is_equal_to("env-key".to_string());
         assert_that!(credential.origin).is_equal_to(CredentialOrigin::EnvVar);
@@ -440,23 +525,117 @@ mod tests {
         test_config: (Config, TempDir),
     ) {
         let (config, _tmp_home) = test_config;
-        let profile = "returns-stored-oauth";
-        Profile::set_oauth_tokens(
-            profile,
-            &config,
-            "access-token".to_string(),
-            Some("refresh-token".to_string()),
-            Some(1_700_000_000),
-        )
-        .unwrap();
+        let profile = Profile::new("returns-stored-oauth", &config);
+        profile
+            .set_oauth_tokens(
+                "access-token".to_string(),
+                Some("refresh-token".to_string()),
+                Some(1_700_000_000),
+                OauthGrantType::DeviceCode,
+            )
+            .unwrap();
 
-        let credential = Profile::get_credential(profile, &config).unwrap();
+        let credential = profile.get_credential().unwrap();
 
         assert_that!(&credential.api_key).is_equal_to("access-token".to_string());
         assert_that!(credential.origin).is_equal_to(CredentialOrigin::OauthAuthorizationPkce(
-            profile.to_string(),
+            profile.name().to_string(),
         ));
         assert_that!(credential.expires_at).is_equal_to(Some(1_700_000_000));
+        assert_that!(profile.oauth_grant_type())
+            .is_ok()
+            .is_some()
+            .is_equal_to(OauthGrantType::DeviceCode);
+    }
+
+    // A stored OAuth token from before grant type was recorded reports `None` ("unknown"),
+    // never an error - spec `rover-431` FR33/FR36.
+    #[rstest]
+    #[serial]
+    fn oauth_grant_type_is_none_when_not_recorded(test_config: (Config, TempDir)) {
+        let (config, _tmp_home) = test_config;
+        let profile = Profile::new("grant-type-not-recorded", &config);
+        // Bypasses `set_oauth_tokens` (which always records a grant type now) to simulate a
+        // credential stored by an older Rover version.
+        Sensitive::OAuth {
+            access_token: "access-token".to_string(),
+            refresh_token: None,
+            expires_at: None,
+            grant_type: None,
+        }
+        .save(profile.name(), &config)
+        .unwrap();
+
+        assert_that!(profile.oauth_grant_type()).is_ok().is_none();
+    }
+
+    // A stored legacy API key has no grant type at all - not an OAuth login, so `None`.
+    #[rstest]
+    #[serial]
+    fn oauth_grant_type_is_none_for_a_legacy_api_key(test_config: (Config, TempDir)) {
+        let (config, _tmp_home) = test_config;
+        let profile = Profile::new("grant-type-for-api-key", &config);
+        profile.set_api_key("profile-key").unwrap();
+
+        assert_that!(profile.oauth_grant_type()).is_ok().is_none();
+    }
+
+    // FR36: removing a credential leaves the profile's settings alone.
+    #[rstest]
+    #[serial]
+    fn delete_credential_keeps_the_settings(test_config: (Config, TempDir)) {
+        let (config, _tmp_home) = test_config;
+        let profile = Profile::new("keeps-settings", &config);
+        profile.set_api_key("profile-key").unwrap();
+        profile
+            .set_setting("APOLLO_REGISTRY_URL", "https://registry.example.com")
+            .unwrap();
+
+        profile.delete_credential().unwrap();
+
+        assert_that!(profile.get_setting("APOLLO_REGISTRY_URL"))
+            .is_ok_containing(Some("https://registry.example.com".to_string()));
+        assert_that!(profile.get_credential())
+            .is_err()
+            .matches(|e| matches!(e, HoustonProblem::NoCredential(_)));
+    }
+
+    // A profile with nothing left in it isn't kept as an empty husk in `list`.
+    #[rstest]
+    #[serial]
+    fn delete_credential_removes_a_profile_with_no_settings(test_config: (Config, TempDir)) {
+        let (config, _tmp_home) = test_config;
+        let profile = Profile::new("nothing-left", &config);
+        profile.set_api_key("profile-key").unwrap();
+
+        profile.delete_credential().unwrap();
+
+        assert_that!(Profile::list(&config)).is_ok().is_empty();
+    }
+
+    // FR37: a known profile (it has stored settings) with no credential of
+    // its own gets its own message, not a generic load failure.
+    #[rstest]
+    #[serial]
+    fn get_credential_names_a_settings_only_profile_with_no_credential(
+        test_config: (Config, TempDir),
+    ) {
+        let (config, _tmp_home) = test_config;
+        let profile = Profile::new("settings-only", &config);
+        profile
+            .set_setting("APOLLO_REGISTRY_URL", "https://registry.example.com")
+            .unwrap();
+
+        let error = profile
+            .get_credential()
+            .expect_err("expected a settings-only profile to have no credential");
+
+        assert_that!(error.to_string()).is_equal_to(format!(
+            "Profile `{name}` has settings but no credential. Run `rover auth login --profile \
+            {name}`, or set `APOLLO_KEY` in the environment.",
+            name = profile.name(),
+        ));
+        assert!(matches!(error, HoustonProblem::NoCredential(_)));
     }
 
     // With no OAuth token stored, `get_credential` should fall back to a legacy API key.
@@ -466,14 +645,14 @@ mod tests {
         test_config: (Config, TempDir),
     ) {
         let (config, _tmp_home) = test_config;
-        let profile = "falls-back-to-legacy";
-        Profile::set_api_key(profile, &config, "profile-key").unwrap();
+        let profile = Profile::new("falls-back-to-legacy", &config);
+        profile.set_api_key("profile-key").unwrap();
 
-        let credential = Profile::get_credential(profile, &config).unwrap();
+        let credential = profile.get_credential().unwrap();
 
         assert_that!(&credential.api_key).is_equal_to("profile-key".to_string());
         assert_that!(credential.origin)
-            .is_equal_to(CredentialOrigin::ConfigFile(profile.to_string()));
+            .is_equal_to(CredentialOrigin::ConfigFile(profile.name().to_string()));
         assert_that!(credential.expires_at).is_none();
     }
 
@@ -484,16 +663,22 @@ mod tests {
         test_config: (Config, TempDir),
     ) {
         let (config, _tmp_home) = test_config;
-        let profile = "oauth-overwrites-legacy";
-        Profile::set_api_key(profile, &config, "profile-key").unwrap();
-        Profile::set_oauth_tokens(profile, &config, "access-token".to_string(), None, None)
+        let profile = Profile::new("oauth-overwrites-legacy", &config);
+        profile.set_api_key("profile-key").unwrap();
+        profile
+            .set_oauth_tokens(
+                "access-token".to_string(),
+                None,
+                None,
+                OauthGrantType::AuthorizationCode,
+            )
             .unwrap();
 
-        let credential = Profile::get_credential(profile, &config).unwrap();
+        let credential = profile.get_credential().unwrap();
 
         assert_that!(&credential.api_key).is_equal_to("access-token".to_string());
         assert_that!(credential.origin).is_equal_to(CredentialOrigin::OauthAuthorizationPkce(
-            profile.to_string(),
+            profile.name().to_string(),
         ));
     }
 
@@ -502,22 +687,22 @@ mod tests {
     #[serial]
     fn set_api_key_overwrites_a_previously_stored_oauth_token(test_config: (Config, TempDir)) {
         let (config, _tmp_home) = test_config;
-        let profile = "api-key-overwrites-oauth";
-        Profile::set_oauth_tokens(
-            profile,
-            &config,
-            "access-token".to_string(),
-            Some("refresh-token".to_string()),
-            Some(1_700_000_000),
-        )
-        .unwrap();
-        Profile::set_api_key(profile, &config, "profile-key").unwrap();
+        let profile = Profile::new("api-key-overwrites-oauth", &config);
+        profile
+            .set_oauth_tokens(
+                "access-token".to_string(),
+                Some("refresh-token".to_string()),
+                Some(1_700_000_000),
+                OauthGrantType::AuthorizationCode,
+            )
+            .unwrap();
+        profile.set_api_key("profile-key").unwrap();
 
-        let credential = Profile::get_credential(profile, &config).unwrap();
+        let credential = profile.get_credential().unwrap();
 
         assert_that!(&credential.api_key).is_equal_to("profile-key".to_string());
         assert_that!(credential.origin)
-            .is_equal_to(CredentialOrigin::ConfigFile(profile.to_string()));
+            .is_equal_to(CredentialOrigin::ConfigFile(profile.name().to_string()));
         assert_that!(credential.expires_at).is_none();
     }
 }

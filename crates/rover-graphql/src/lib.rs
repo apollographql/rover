@@ -48,24 +48,74 @@ struct SimplifiedErrorList {
 impl From<&Vec<graphql_client::Error>> for SimplifiedErrorList {
     fn from(errors: &Vec<graphql_client::Error>) -> Self {
         Self {
-            errors: errors
-                .iter()
-                .flat_map(|error| {
-                    error
-                        .extensions
-                        .as_ref()
-                        .and_then(|extensions| extensions.get("response"))
-                        .map(ToString::to_string)
-                        .and_then(|response| {
-                            serde_json::from_str::<PartialErrorInnerBody>(&response).ok()
-                        })
-                        .map(|partial_error_inner_body| partial_error_inner_body.body.errors)
-                        .into_iter()
-                        .flatten()
-                        .map(|partial_error_inner_error| partial_error_inner_error.message)
-                })
-                .collect(),
+            errors: errors.iter().flat_map(ErrorMessages::messages).collect(),
         }
+    }
+}
+
+/// Every message a GraphQL error carries.
+trait ErrorMessages {
+    fn messages(&self) -> impl Iterator<Item = String>;
+}
+
+impl ErrorMessages for graphql_client::Error {
+    fn messages(&self) -> impl Iterator<Item = String> {
+        // Some upstream services wrap a nested error body in `extensions.response` (e.g. a
+        // federated subgraph's own error response); surface those messages too. But always
+        // include the error's own top-level `message` first - that's where Studio's own
+        // credential-rejection errors ("Unauthorized: Invalid credentials provided") actually
+        // live, with no nested `response` extension at all.
+        let nested = self
+            .extensions
+            .as_ref()
+            .and_then(|extensions| extensions.get("response"))
+            .map(ToString::to_string)
+            .and_then(|response| serde_json::from_str::<PartialErrorInnerBody>(&response).ok())
+            .map(|partial_error_inner_body| partial_error_inner_body.body.errors)
+            .into_iter()
+            .flatten()
+            .map(|partial_error_inner_error| partial_error_inner_error.message);
+        std::iter::once(self.message.clone()).chain(nested)
+    }
+}
+
+/// The message Studio puts in a GraphQL error when it refuses a credential. The status is in the
+/// message because it never was a status on the response: Studio answers `200`.
+pub const REJECTED_CREDENTIAL_MESSAGE: &str = "406: Not Acceptable";
+
+/// Recognizes a GraphQL response in which the Platform API rejected the credential.
+///
+/// The Platform API can refuse a credential with a `200` response whose GraphQL errors say so,
+/// either as [`REJECTED_CREDENTIAL_MESSAGE`] or with a message mentioning "unauthorized" or
+/// "invalid credentials", including in an error nested in `extensions.response`. Only Studio
+/// speaks this protocol: don't apply it to a customer's own GraphQL endpoint, which could return
+/// the same messages for unrelated reasons.
+pub trait CredentialRejection {
+    /// Whether this says the credential was rejected.
+    fn rejects_credential(&self) -> bool;
+}
+
+impl CredentialRejection for graphql_client::Error {
+    fn rejects_credential(&self) -> bool {
+        self.message == REJECTED_CREDENTIAL_MESSAGE
+            || self.messages().any(|message| {
+                let message = message.to_lowercase();
+                message.contains("unauthorized") || message.contains("invalid credentials")
+            })
+    }
+}
+
+impl CredentialRejection for [graphql_client::Error] {
+    fn rejects_credential(&self) -> bool {
+        self.iter().any(CredentialRejection::rejects_credential)
+    }
+}
+
+impl<T> CredentialRejection for graphql_client::Response<T> {
+    fn rejects_credential(&self) -> bool {
+        self.errors
+            .as_deref()
+            .is_some_and(CredentialRejection::rejects_credential)
     }
 }
 
@@ -97,7 +147,17 @@ pub enum GraphQLServiceError<T: Send + Sync + fmt::Debug> {
     #[error("Serialization error")]
     Serialization(serde_json::Error),
     /// Data deserialization error
-    #[error("Deserialization error")]
+    ///
+    /// The message names the HTTP status and where parsing failed, but deliberately never the
+    /// body or `serde_json`'s own message: a body that failed to parse may still carry a secret
+    /// (a client-credential pair's, from a create or rotate), and `serde_json`'s message can quote
+    /// a string value from it.
+    #[error(
+        "Deserialization error: the response (HTTP {status_code}) had a {} error at line {}, column {}",
+        describe_category(error.classify()),
+        error.line(),
+        error.column()
+    )]
     Deserialization {
         /// The source error
         error: serde_json::Error,
@@ -107,13 +167,13 @@ pub enum GraphQLServiceError<T: Send + Sync + fmt::Debug> {
         status_code: StatusCode,
     },
     /// [`http`]-related error, probably from header-related tasks
-    #[error("HTTP error: {:?}", .0)]
+    #[error("HTTP error")]
     Http(#[from] http::Error),
     /// Error that occurs from a failure to parse a [`Uri`] from a [`Url`]
     #[error("Unable to convert URL to URI.")]
     InvalidUri(#[from] InvalidUri),
     /// Errors that occur as a result of the underlying [`HttpService`] failing
-    #[error("Upstream service error: {:?}", .0)]
+    #[error("Upstream service error")]
     UpstreamService(#[from] Box<dyn std::error::Error + Send + Sync>),
     /// This shouldn't ever happen
     #[error(transparent)]
@@ -255,23 +315,25 @@ where
                 })?;
 
             if let Some(errors) = graphql_response.errors {
-                match graphql_response.data {
-                    Some(data) => {
-                        let friendly_errors_detail = SimplifiedErrorList::from(&errors).errors;
+                let friendly_errors_detail = SimplifiedErrorList::from(&errors).errors;
 
-                        if friendly_errors_detail
-                            .join("")
-                            .contains("Invalid credentials")
-                        {
-                            Err(GraphQLServiceError::InvalidCredentials {})
-                        } else {
-                            Err(GraphQLServiceError::PartialError {
-                                data,
-                                errors,
-                                friendly_errors_detail,
-                            })
-                        }
-                    }
+                // Checked once, regardless of whether the response also carried a
+                // `data` field - a credential rejection is a credential rejection
+                // whether or not the server happened to include `"data": null` or
+                // omit the field entirely.
+                if friendly_errors_detail.iter().any(|message| {
+                    let message = message.to_lowercase();
+                    message.contains("unauthorized") || message.contains("invalid credentials")
+                }) {
+                    return Err(GraphQLServiceError::InvalidCredentials {});
+                }
+
+                match graphql_response.data {
+                    Some(data) => Err(GraphQLServiceError::PartialError {
+                        data,
+                        errors,
+                        friendly_errors_detail,
+                    }),
                     None => Err(GraphQLServiceError::NoData(errors)),
                 }
             } else {
@@ -285,24 +347,45 @@ where
 }
 
 //noinspection HttpUrlsUsage
+/// Names a [`serde_json::error::Category`] for [`GraphQLServiceError::Deserialization`]'s
+/// message: `syntax` means the body wasn't JSON at all, `data` that it was JSON of the wrong
+/// shape.
+const fn describe_category(category: serde_json::error::Category) -> &'static str {
+    match category {
+        serde_json::error::Category::Io => "I/O",
+        serde_json::error::Category::Syntax => "syntax",
+        serde_json::error::Category::Data => "data",
+        serde_json::error::Category::Eof => "unexpected end-of-input",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::str::FromStr;
 
     use anyhow::Result;
     use bytes::Bytes;
+    use futures::future;
     use graphql_client::{GraphQLQuery, QueryBody};
     use http::{HeaderValue, Method, StatusCode, Uri};
-    use rover_http::{body::body_to_bytes, Full, HttpRequest, HttpResponse, HttpServiceError};
+    use rover_http::{
+        body::body_to_bytes, test::MockHttpService, Full, HttpRequest, HttpResponse,
+        HttpServiceError,
+    };
+    use rover_tower::test::{expect_poll_ready, MockCloneService};
     use rstest::rstest;
     use serde::{Deserialize, Serialize};
+    use serde_json::json;
     use speculoos::prelude::*;
     use tokio::task;
     use tower::{Service, ServiceBuilder, ServiceExt};
     use tower_test::mock;
     use url::Url;
 
-    use super::{GraphQLLayer, GraphQLRequest, GraphQLServiceError, JSON_CONTENT_TYPE};
+    use super::{
+        CredentialRejection, GraphQLLayer, GraphQLRequest, GraphQLService, GraphQLServiceError,
+        JSON_CONTENT_TYPE,
+    };
 
     struct TestQuery {}
 
@@ -451,6 +534,137 @@ mod tests {
         Ok(())
     }
 
+    // Studio's own credential-rejection response has `"data": null` and puts
+    // the credential-rejection message directly on the error, not nested
+    // under `extensions.response`. The check must catch it whether the
+    // message mentions "unauthorized", "invalid credentials", both, or
+    // either in a different case.
+    #[rstest]
+    #[case::unauthorized_only("Unauthorized")]
+    #[case::invalid_credentials_only("Invalid credentials provided")]
+    #[case::both("Unauthorized: Invalid credentials provided")]
+    #[case::mixed_case("UNAUTHORIZED: INVALID CREDENTIALS PROVIDED")]
+    #[tokio::test]
+    pub async fn test_invalid_credentials_with_null_data(#[case] message: &str) -> Result<()> {
+        let message = message.to_string();
+        let mut mock = MockHttpService::new();
+        expect_poll_ready!(mock);
+        mock.expect_call().returning(move |_| {
+            let error = graphql_client::Error {
+                message: message.clone(),
+                locations: None,
+                path: None,
+                extensions: None,
+            };
+            let graphql_response: graphql_client::Response<TestQueryResponse> =
+                graphql_client::Response {
+                    data: None,
+                    errors: Some(vec![error]),
+                    extensions: None,
+                };
+            let mock_http_response = http::Response::builder()
+                .body(Full::new(Bytes::from(
+                    serde_json::to_vec(&graphql_response).unwrap(),
+                )))
+                .unwrap();
+            future::ready(Ok(mock_http_response))
+        });
+
+        let service = GraphQLService::new(None, MockCloneService::new(mock));
+        let request: GraphQLRequest<TestQuery> =
+            GraphQLRequest::new(TestQueryVariables { variable: 7 });
+        let result = service.oneshot(request).await;
+
+        assert_that!(result)
+            .is_err()
+            .matches(|err| matches!(err, GraphQLServiceError::InvalidCredentials()));
+        Ok(())
+    }
+
+    // Same credential-rejection messages, but the response also carries a
+    // (partial) `data` field - confirms the check isn't skipped just because
+    // `data` happened to be present.
+    #[rstest]
+    #[case::unauthorized_only("Unauthorized")]
+    #[case::invalid_credentials_only("Invalid credentials provided")]
+    #[case::both("Unauthorized: Invalid credentials provided")]
+    #[case::mixed_case("UNAUTHORIZED: INVALID CREDENTIALS PROVIDED")]
+    #[tokio::test]
+    pub async fn test_invalid_credentials_with_partial_data(#[case] message: &str) -> Result<()> {
+        let message = message.to_string();
+        let mut mock = MockHttpService::new();
+        expect_poll_ready!(mock);
+        mock.expect_call().returning(move |_| {
+            let error = graphql_client::Error {
+                message: message.clone(),
+                locations: None,
+                path: None,
+                extensions: None,
+            };
+            let graphql_response: graphql_client::Response<TestQueryResponse> =
+                graphql_client::Response {
+                    data: Some(TestQueryResponse { inner_data: 0 }),
+                    errors: Some(vec![error]),
+                    extensions: None,
+                };
+            let mock_http_response = http::Response::builder()
+                .body(Full::new(Bytes::from(
+                    serde_json::to_vec(&graphql_response).unwrap(),
+                )))
+                .unwrap();
+            future::ready(Ok(mock_http_response))
+        });
+
+        let service = GraphQLService::new(None, MockCloneService::new(mock));
+        let request: GraphQLRequest<TestQuery> =
+            GraphQLRequest::new(TestQueryVariables { variable: 7 });
+        let result = service.oneshot(request).await;
+
+        assert_that!(result)
+            .is_err()
+            .matches(|err| matches!(err, GraphQLServiceError::InvalidCredentials()));
+        Ok(())
+    }
+
+    // A non-credential error with `data` present must still fall through to
+    // `PartialError`, not `InvalidCredentials` - the broadened substring
+    // check must not swallow unrelated errors.
+    #[tokio::test]
+    pub async fn test_partial_error_when_not_a_credential_rejection() -> Result<()> {
+        let mut mock = MockHttpService::new();
+        expect_poll_ready!(mock);
+        mock.expect_call().returning(|_| {
+            let error = graphql_client::Error {
+                message: "something went wrong".to_string(),
+                locations: None,
+                path: None,
+                extensions: None,
+            };
+            let graphql_response: graphql_client::Response<TestQueryResponse> =
+                graphql_client::Response {
+                    data: Some(TestQueryResponse { inner_data: 0 }),
+                    errors: Some(vec![error]),
+                    extensions: None,
+                };
+            let mock_http_response = http::Response::builder()
+                .body(Full::new(Bytes::from(
+                    serde_json::to_vec(&graphql_response).unwrap(),
+                )))
+                .unwrap();
+            future::ready(Ok(mock_http_response))
+        });
+
+        let service = GraphQLService::new(None, MockCloneService::new(mock));
+        let request: GraphQLRequest<TestQuery> =
+            GraphQLRequest::new(TestQueryVariables { variable: 7 });
+        let result = service.oneshot(request).await;
+
+        assert_that!(result)
+            .is_err()
+            .matches(|err| matches!(err, GraphQLServiceError::PartialError { .. }));
+        Ok(())
+    }
+
     #[rstest]
     #[case::ok(StatusCode::OK)]
     #[case::internal_server_error(StatusCode::INTERNAL_SERVER_ERROR)]
@@ -496,7 +710,8 @@ mod tests {
 
         let result = service_call_fut.await;
 
-        assert_that!(result).is_err().matches(|err| match err {
+        let err = result.unwrap_err();
+        assert_that!(err).matches(|err| match err {
             GraphQLServiceError::Deserialization {
                 data, status_code, ..
             } => {
@@ -505,5 +720,86 @@ mod tests {
             }
             _ => false,
         });
+        // The message locates the failure without quoting the body, which may hold a secret.
+        assert_that!(err.to_string()).is_equal_to(format!(
+            "Deserialization error: the response (HTTP {expected_status_code}) had a syntax error \
+            at line 1, column 1"
+        ));
+    }
+
+    // A body of the right JSON syntax but the wrong shape is a `data` error, located precisely.
+    #[test]
+    fn a_mistyped_body_is_reported_as_a_data_error() {
+        let error = serde_json::from_str::<()>("true").unwrap_err();
+        let err = GraphQLServiceError::<()>::Deserialization {
+            error,
+            data: Bytes::from_static(b"true"),
+            status_code: StatusCode::OK,
+        };
+
+        assert_that!(err.to_string()).is_equal_to(
+            "Deserialization error: the response (HTTP 200 OK) had a data error at line 1, \
+            column 4"
+                .to_string(),
+        );
+    }
+
+    #[test]
+    fn http_message_excludes_its_cause() {
+        let invalid_uri = "".parse::<http::Uri>().unwrap_err();
+        let cause = invalid_uri.to_string();
+        let err = GraphQLServiceError::<()>::Http(invalid_uri.into());
+
+        assert_that!(err.to_string()).is_equal_to("HTTP error".to_string());
+        assert_that!(std::error::Error::source(&err)
+            .expect("cause is still linked")
+            .to_string())
+        .is_equal_to(cause);
+    }
+
+    #[test]
+    fn upstream_service_message_excludes_its_cause() {
+        let err = GraphQLServiceError::<()>::UpstreamService(Box::<
+            dyn std::error::Error + Send + Sync,
+        >::from(
+            "the upstream service refused the request",
+        ));
+
+        assert_that!(err.to_string()).is_equal_to("Upstream service error".to_string());
+        assert_that!(std::error::Error::source(&err)
+            .expect("cause is still linked")
+            .to_string())
+        .is_equal_to("the upstream service refused the request".to_string());
+    }
+
+    #[rstest]
+    #[case::studio_status_message(json!({"errors": [{"message": "406: Not Acceptable"}]}), true)]
+    #[case::unauthorized(
+        json!({"errors": [{"message": "Unauthorized: Invalid credentials provided"}]}),
+        true
+    )]
+    #[case::invalid_credentials_any_case(json!({"errors": [{"message": "INVALID CREDENTIALS"}]}), true)]
+    #[case::nested(
+        json!({"errors": [{
+            "message": "upstream failed",
+            "extensions": {"response": {"body": {"errors": [{"message": "Unauthorized"}]}}}
+        }]}),
+        true
+    )]
+    #[case::one_of_several(
+        json!({"errors": [{"message": "lookup failed"}, {"message": "406: Not Acceptable"}]}),
+        true
+    )]
+    #[case::unrelated(json!({"errors": [{"message": "lookup failed"}]}), false)]
+    #[case::status_in_other_text(json!({"errors": [{"message": "status 406 was not acceptable"}]}), false)]
+    #[case::no_errors(json!({"data": {"me": null}}), false)]
+    fn a_response_rejects_the_credential_only_when_an_error_says_so(
+        #[case] body: serde_json::Value,
+        #[case] expected: bool,
+    ) {
+        let response: graphql_client::Response<serde_json::Value> =
+            serde_json::from_value(body).unwrap();
+
+        assert_that!(response.rejects_credential()).is_equal_to(expected);
     }
 }

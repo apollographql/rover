@@ -12,19 +12,18 @@ mod no_dev;
 #[cfg(feature = "composition-js")]
 mod router;
 
-use std::net::IpAddr;
+use std::{net::IpAddr, str::FromStr};
 
 use clap::Parser;
 use derive_getters::Getters;
 use rover_studio::types::GraphRef;
-use serde::Serialize;
 
 use crate::{
     options::{OptionalSubgraphOpts, PluginOpts},
     utils::parsers::FileDescriptorType,
 };
 
-#[derive(Debug, Serialize, Parser)]
+#[derive(Debug, Parser)]
 /// Command that represents running a local router, and composition to test local changes to
 /// subgraphs.
 pub struct Dev {
@@ -32,7 +31,7 @@ pub struct Dev {
     pub(crate) opts: DevOpts,
 }
 
-#[derive(Debug, Serialize, Parser)]
+#[derive(Debug, Parser)]
 pub struct DevOpts {
     #[clap(flatten)]
     pub plugin_opts: PluginOpts,
@@ -48,7 +47,7 @@ pub struct DevOpts {
     pub mcp: mcp::Opts,
 }
 
-#[derive(Debug, Parser, Serialize, Clone, Getters)]
+#[derive(Debug, Parser, Clone, Getters)]
 pub struct SupergraphOpts {
     /// The port the graph router should listen on.
     ///
@@ -70,7 +69,6 @@ pub struct SupergraphOpts {
     ///
     /// For information on the format of this file, please see https://www.apollographql.com/docs/router/configuration/overview/#yaml-config-file.
     #[arg(long = "router-config")]
-    #[serde(skip_serializing)]
     router_config_path: Option<Utf8PathBuf>,
 
     /// The path to a supergraph configuration file. If provided, subgraphs will be loaded from this
@@ -95,7 +93,7 @@ pub struct SupergraphOpts {
     graph_ref: Option<GraphRef>,
 
     /// The version of Apollo Federation to use for composition
-    #[arg(long = "federation-version")]
+    #[arg(long = "federation-version", value_parser = crate::federation::parse_federation_version)]
     federation_version: Option<FederationVersion>,
 
     /// The path to an offline enterprise license file.
@@ -107,30 +105,68 @@ pub struct SupergraphOpts {
     /// Path to write the composed supergraph schema to, (re)writing it on every successful composition.
     #[arg(long = "supergraph-output")]
     supergraph_output: Option<Utf8PathBuf>,
-}
 
-lazy_static::lazy_static! {
-    pub(crate) static ref OVERRIDE_DEV_ROUTER_VERSION: Option<String> =
-      std::env::var("APOLLO_ROVER_DEV_ROUTER_VERSION").ok();
+    /// The version of the GraphOS Router to use.
+    ///
+    /// You can also use the `APOLLO_ROVER_DEV_ROUTER_VERSION` environment variable.
+    #[arg(long = "router-version", env = "APOLLO_ROVER_DEV_ROUTER_VERSION")]
+    pub(crate) router_version: Option<String>,
 
+    /// The version of Apollo Federation to use for composition.
+    ///
+    /// You can also use the `APOLLO_ROVER_DEV_COMPOSITION_VERSION` environment
+    /// variable. `--federation-version` takes precedence over both.
     // this number should be mapped to the federation version used by the router
     // https://www.apollographql.com/docs/router/federation-version-support/#support-table
-    pub(crate) static ref OVERRIDE_DEV_COMPOSITION_VERSION: Option<String> =
-        std::env::var("APOLLO_ROVER_DEV_COMPOSITION_VERSION").ok();
+    #[arg(
+        long = "composition-version",
+        env = "APOLLO_ROVER_DEV_COMPOSITION_VERSION",
+        value_parser = parse_composition_version
+    )]
+    pub(crate) composition_version: Option<String>,
+}
+
+/// Checks a `--composition-version` (or `APOLLO_ROVER_DEV_COMPOSITION_VERSION`) value when the
+/// command line is parsed, so a bad one fails the command before anything starts.
+///
+/// The value is an exact version like `2.9.0`, written without a leading `=`: `rover dev` adds
+/// the `=` that `supergraph.yaml` and `--federation-version` use when it builds the federation
+/// version from it. A value that already starts with one is rejected, because it would become
+/// the invalid `==2.9.0`.
+fn parse_composition_version(input: &str) -> Result<String, String> {
+    FederationVersion::from_str(&format!("={input}"))
+        .map(|_| input.to_string())
+        .map_err(|_| {
+            format!(
+                "`{input}` is not a supported composition version. Use an exact version, such as `2.9.0`, with no leading `=`"
+            )
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use camino::Utf8PathBuf;
     use clap::Parser;
+    use speculoos::prelude::*;
 
     use super::DevOpts;
+
+    /// `args` parsed with none of the environment variables other tests here
+    /// set, which clap would otherwise read while one of them has it set.
+    fn parse_without_env(args: &[&str]) -> Result<DevOpts, clap::Error> {
+        temp_env::with_vars_unset(
+            [
+                "APOLLO_ROVER_DEV_COMPOSITION_VERSION",
+                "APOLLO_ROVER_DEV_ROUTER_VERSION",
+            ],
+            || DevOpts::try_parse_from(args),
+        )
+    }
 
     #[test]
     fn supergraph_output_flag_parses_into_supergraph_opts() {
         let opts =
-            DevOpts::try_parse_from(["dev", "--supergraph-output", "build/supergraph.graphql"])
-                .unwrap();
+            parse_without_env(&["dev", "--supergraph-output", "build/supergraph.graphql"]).unwrap();
         assert_eq!(
             opts.supergraph_opts.supergraph_output,
             Some(Utf8PathBuf::from("build/supergraph.graphql"))
@@ -139,7 +175,89 @@ mod tests {
 
     #[test]
     fn supergraph_output_defaults_to_none() {
-        let opts = DevOpts::try_parse_from(["dev"]).unwrap();
+        let opts = parse_without_env(&["dev"]).unwrap();
         assert_eq!(opts.supergraph_opts.supergraph_output, None);
+    }
+
+    #[test]
+    fn router_version_flag_wins_over_env_var() {
+        let opts = temp_env::with_var("APOLLO_ROVER_DEV_ROUTER_VERSION", Some("1.2.3"), || {
+            DevOpts::try_parse_from(["dev", "--router-version", "4.5.6"])
+        })
+        .unwrap();
+        assert_that!(opts.supergraph_opts.router_version).is_equal_to(Some("4.5.6".to_string()));
+    }
+
+    #[test]
+    fn router_version_env_var_applies_alone() {
+        let opts = temp_env::with_var("APOLLO_ROVER_DEV_ROUTER_VERSION", Some("1.2.3"), || {
+            DevOpts::try_parse_from(["dev"])
+        })
+        .unwrap();
+        assert_that!(opts.supergraph_opts.router_version).is_equal_to(Some("1.2.3".to_string()));
+    }
+
+    #[test]
+    fn composition_version_flag_wins_over_env_var() {
+        let opts = temp_env::with_var(
+            "APOLLO_ROVER_DEV_COMPOSITION_VERSION",
+            Some("2.7.0"),
+            || DevOpts::try_parse_from(["dev", "--composition-version", "2.9.0"]),
+        )
+        .unwrap();
+        assert_that!(opts.supergraph_opts.composition_version)
+            .is_equal_to(Some("2.9.0".to_string()));
+    }
+
+    #[test]
+    fn composition_version_env_var_applies_alone() {
+        let opts = temp_env::with_var(
+            "APOLLO_ROVER_DEV_COMPOSITION_VERSION",
+            Some("2.7.0"),
+            || DevOpts::try_parse_from(["dev"]),
+        )
+        .unwrap();
+        assert_that!(opts.supergraph_opts.composition_version)
+            .is_equal_to(Some("2.7.0".to_string()));
+    }
+
+    // An invalid version fails the command when it is parsed, from the flag or from the
+    // environment, instead of being reported and then ignored once `rover dev` has started.
+    #[rstest::rstest]
+    #[case::leading_equals("=2.15.2")]
+    #[case::bare_major("2")]
+    #[case::major_minor("2.9")]
+    #[case::not_a_version("banana")]
+    #[case::empty("")]
+    fn an_invalid_composition_version_fails_the_flag(#[case] version: &str) {
+        let error =
+            temp_env::with_var("APOLLO_ROVER_DEV_COMPOSITION_VERSION", None::<&str>, || {
+                DevOpts::try_parse_from(["dev", "--composition-version", version])
+            })
+            .unwrap_err();
+
+        assert_that!(error.to_string().contains(&format!(
+            "`{version}` is not a supported composition version. Use an exact version, such as `2.9.0`, with no leading `=`"
+        )))
+        .named(&error.to_string())
+        .is_true();
+    }
+
+    #[test]
+    fn an_invalid_composition_version_fails_the_environment_variable() {
+        let error = temp_env::with_var(
+            "APOLLO_ROVER_DEV_COMPOSITION_VERSION",
+            Some("=2.15.2"),
+            || DevOpts::try_parse_from(["dev"]),
+        )
+        .unwrap_err();
+
+        assert_that!(
+            error
+                .to_string()
+                .contains("is not a supported composition version")
+        )
+        .named(&error.to_string())
+        .is_true();
     }
 }

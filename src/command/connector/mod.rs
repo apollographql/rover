@@ -4,9 +4,9 @@ use anyhow::anyhow;
 use apollo_federation_types::config::{FederationVersion, SchemaSource};
 use camino::Utf8PathBuf;
 use clap::Parser;
+use rover_print::{print::Print, style::StyledText};
 use rover_studio::types::GraphRef;
 use semver::Version;
-use serde::Serialize;
 
 #[cfg(target_os = "macos")]
 use crate::command::connector::{analyze::AnalyzeCurl, generate::GenerateConnector};
@@ -18,7 +18,8 @@ use crate::{
         pipeline::{CompositionPipeline, state::Run},
         supergraph::config::lazy::LazilyResolvedSubgraph,
     },
-    options::PluginOpts,
+    options::{PluginOpts, ProfileOpt},
+    plugin::error::RequestOrigin,
     utils::{client::StudioClientConfig, parsers::FileDescriptorType},
 };
 
@@ -27,10 +28,11 @@ pub mod analyze;
 #[cfg(target_os = "macos")]
 pub mod generate;
 pub mod list;
+pub mod output;
 pub mod run;
 pub mod test;
 
-#[derive(Debug, Serialize, Parser)]
+#[derive(Debug, Parser)]
 pub struct Connector {
     #[clap(subcommand)]
     command: Command,
@@ -40,11 +42,10 @@ pub struct Connector {
 
     /// The version of Apollo Federation to use for composition. If no version is supplied, Rover
     /// will use the latest 2.x version
-    #[arg(long = "federation-version")]
+    #[arg(long = "federation-version", value_parser = crate::federation::parse_federation_version)]
     pub federation_version: Option<FederationVersion>,
 
     /// The relative path to the supergraph configuration file. You can pass `-` to use stdin instead of a file.
-    #[serde(skip_serializing)]
     #[arg(long = "supergraph-config")]
     pub supergraph_yaml: Option<FileDescriptorType>,
 
@@ -58,7 +59,7 @@ pub struct Connector {
     pub graph_ref: Option<GraphRef>,
 }
 
-#[derive(Debug, Parser, Serialize)]
+#[derive(Debug, Parser)]
 #[clap(about = "Work with Apollo Connectors")]
 pub enum Command {
     #[cfg(target_os = "macos")]
@@ -77,10 +78,21 @@ pub enum Command {
 }
 
 impl Connector {
+    /// The `supergraph` version this command was given, and where. The
+    /// precedence it then takes its place in is shared with every other
+    /// plugin-using command.
+    fn federation_version_override(&self) -> Option<(FederationVersion, RequestOrigin)> {
+        self.federation_version
+            .clone()
+            .map(|version| (version, RequestOrigin::Flag("--federation-version")))
+    }
+
     pub(crate) async fn run(
         &self,
         override_install_path: Option<Utf8PathBuf>,
         client_config: StudioClientConfig,
+        profile: &ProfileOpt,
+        stderr: &impl Print,
     ) -> RoverResult<RoverOutput> {
         use Command::*;
 
@@ -93,9 +105,10 @@ impl Connector {
         };
 
         let composition_pipeline = get_supergraph_binary(
-            self.federation_version.clone(),
+            self.federation_version_override(),
             client_config,
             override_install_path,
+            profile.clone(),
             self.plugin_opts.clone(),
             supergraph_yaml.clone(),
             self.graph_ref.clone(),
@@ -104,6 +117,9 @@ impl Connector {
         .await?;
         let default_subgraph = default_subgraph(&supergraph_yaml, &composition_pipeline).await;
         let supergraph_binary = composition_pipeline.state.supergraph_binary?;
+        stderr.print(&StyledText::plain(
+            supergraph_binary.provenance().to_string(),
+        ));
         let minimum_version = Version::parse("2.12.0-preview.7")?;
         let current_version = supergraph_binary.version();
         if current_version < &minimum_version {

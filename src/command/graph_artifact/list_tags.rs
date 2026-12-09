@@ -1,14 +1,11 @@
 use clap::Parser;
 use rover_client::operations::graph_artifact::list_tags::{self, ListTagsInput};
-use serde::Serialize;
 
 use super::list_tags_output::ListTagsOutput;
 use crate::{RoverOutput, RoverResult, options::ProfileOpt, utils::client::StudioClientConfig};
 
-#[derive(Debug, Serialize, Parser)]
+#[derive(Debug, Parser)]
 pub struct ListTags {
-    #[clap(flatten)]
-    profile: ProfileOpt,
     #[arg(long)]
     graph_id: String,
     #[arg(long)]
@@ -21,8 +18,12 @@ pub struct ListTags {
 }
 
 impl ListTags {
-    pub async fn run(&self, client_config: StudioClientConfig) -> RoverResult<RoverOutput> {
-        let client = client_config.get_authenticated_client(&self.profile)?;
+    pub async fn run(
+        &self,
+        client_config: StudioClientConfig,
+        profile: &ProfileOpt,
+    ) -> RoverResult<RoverOutput> {
+        let client = client_config.get_authenticated_client(profile)?;
 
         let input = match &self.digest {
             Some(digest) => ListTagsInput::ByDigest {

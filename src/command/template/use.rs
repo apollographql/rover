@@ -7,7 +7,6 @@ use anyhow::{Context, anyhow};
 use camino::Utf8PathBuf;
 use clap::{CommandFactory, Parser, error::ErrorKind as ClapErrorKind};
 use dialoguer::Input;
-use serde::Serialize;
 
 use super::templates::{get_template, get_templates_for_language, selection_prompt};
 use crate::{
@@ -15,7 +14,7 @@ use crate::{
     utils::template::download_template,
 };
 
-#[derive(Clone, Debug, Parser, Serialize)]
+#[derive(Clone, Debug, Parser)]
 pub struct Use {
     #[clap(flatten)]
     options: TemplateOpt,
@@ -33,11 +32,11 @@ pub struct Use {
 }
 
 impl Use {
-    pub async fn run(&self) -> RoverResult<RoverOutput> {
+    pub async fn run(&self, templates_api: Option<&str>) -> RoverResult<RoverOutput> {
         // find the template to extract
         let (template_id, download_url) = if let Some(template_id) = &self.template {
             // if they specify an ID, get it
-            let result = get_template(template_id).await?;
+            let result = get_template(template_id, templates_api).await?;
             if let Some(result) = result {
                 (template_id.clone(), result.download_url)
             } else {
@@ -50,7 +49,7 @@ impl Use {
         } else {
             // otherwise, ask them what language they want to use
             let project_language = self.options.get_or_prompt_language()?;
-            let templates = get_templates_for_language(project_language).await?;
+            let templates = get_templates_for_language(project_language, templates_api).await?;
             let template = selection_prompt(templates)?;
             (template.id, template.download_url)
         };

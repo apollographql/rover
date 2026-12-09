@@ -34,10 +34,32 @@ pub struct Config {
 }
 
 impl Config {
-    /// Creates a new instance of `Config`
+    /// Creates a new instance of `Config`, creating `override_home` (or the
+    /// default config directory) if it doesn't already exist.
     pub fn new(
         override_home: Option<&impl AsRef<Utf8Path>>,
         override_api_key: Option<String>,
+    ) -> Result<Config, HoustonProblem> {
+        Self::build(override_home, override_api_key, true)
+    }
+
+    /// Like [`Config::new`], but never creates the config directory - for
+    /// read-only callers (e.g. `rover config show`) that must report what's
+    /// there without establishing anything that wasn't already present
+    /// (FR18). Every read through `Profile` already tolerates a missing
+    /// directory (an empty/absent result, not an error), so a `Config`
+    /// built this way is safe to hand to any read-only path.
+    pub fn read_only(
+        override_home: Option<&impl AsRef<Utf8Path>>,
+        override_api_key: Option<String>,
+    ) -> Result<Config, HoustonProblem> {
+        Self::build(override_home, override_api_key, false)
+    }
+
+    fn build(
+        override_home: Option<&impl AsRef<Utf8Path>>,
+        override_api_key: Option<String>,
+        create_if_missing: bool,
     ) -> Result<Config, HoustonProblem> {
         let home = match override_home {
             Some(home) => {
@@ -63,7 +85,7 @@ impl Config {
             }
         }?;
 
-        if !home.exists() {
+        if create_if_missing && !home.exists() {
             Fs::create_dir_all(&home)
                 .map_err(|_| HoustonProblem::CouldNotCreateConfigHome(home.to_string()))?;
         }
@@ -89,7 +111,8 @@ impl Config {
             if let Err(error) = profile::delete_credential(&profile_name, self) {
                 stderr.warnln(format!(
                     "failed to remove credential for profile '{profile_name}' from the secret \
-                    store while clearing config: {error}"
+                    store while clearing config: {}",
+                    rover_std::format_error_chain(&error)
                 ));
             }
         }
@@ -97,7 +120,7 @@ impl Config {
             .map_err(|_| HoustonProblem::NoConfigFound(self.home.to_string()))
     }
 
-    /// Writes elv2 = "accept" to self.home.join("elv2.toml")
+    /// Writes elv2 = "accept" to self.home.join("elv2_license.toml")
     pub fn remember_elv2_license_accept(&self) -> Result<(), HoustonProblem> {
         let toml_path = self.get_elv2_toml_path();
         let elv2_toml = Elv2Toml { did_accept: true };
@@ -106,7 +129,7 @@ impl Config {
         Ok(())
     }
 
-    /// Retrieves the value of self.home.join("elv2.toml")
+    /// Retrieves the value of self.home.join("elv2_license.toml")
     pub fn did_accept_elv2_license(&self) -> bool {
         let toml_path = self.get_elv2_toml_path();
         if let Ok(contents) = Fs::read_file(toml_path) {
@@ -163,7 +186,9 @@ mod tests {
         let tmp_path = Utf8PathBuf::try_from(tmp_home.path().to_path_buf()).unwrap();
         let config = Config::new(Some(&tmp_path), None).unwrap();
         let profile = "clear-broken-credential";
-        Profile::set_api_key(profile, &config, "some-key").unwrap();
+        Profile::new(profile, &config)
+            .set_api_key("some-key")
+            .unwrap();
 
         // corrupt the shared credentials file directly so this profile's
         // secret-store delete fails genuinely (not just "unavailable"). A

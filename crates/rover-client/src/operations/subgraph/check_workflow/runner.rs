@@ -4,8 +4,9 @@ use rover_studio::types::GraphRef;
 
 use self::subgraph_check_workflow_query::{
     CheckWorkflowStatus, CheckWorkflowTaskStatus, ProposalStatus,
+    SubgraphCheckWorkflowQueryGraphCheckWorkflowTasksOn,
     SubgraphCheckWorkflowQueryGraphCheckWorkflowTasksOn::{
-        CompositionCheckTask, CustomCheckTask, DownstreamCheckTask, LintCheckTask,
+        CompositionCheckTask, CustomCheckTask, DownstreamCheckTask, FilterCheckTask, LintCheckTask,
         OperationsCheckTask, ProposalsCheckTask,
     },
     SubgraphCheckWorkflowQueryGraphCheckWorkflowTasksOnCustomCheckTaskResult,
@@ -19,8 +20,9 @@ use crate::{
     operations::subgraph::check_workflow::types::QueryResponseData,
     shared::{
         check_workflow_poll::{poll_check_workflow, PollState},
-        CheckTaskStatus, CheckWorkflowResponse, CustomCheckResponse, Diagnostic,
-        DownstreamCheckResponse, LintCheckResponse, OperationCheckResponse, ProposalsCheckResponse,
+        CheckTaskKind, CheckTaskStatus, CheckTaskSummary, CheckWorkflowResponse,
+        CustomCheckResponse, Diagnostic, DownstreamCheckResponse, DownstreamVariantCheckResult,
+        LintCheckResponse, OperationCheckResponse, ProposalsCheckResponse,
         ProposalsCheckSeverityLevel, ProposalsCoverage, RelatedProposal, SchemaChange, Violation,
     },
     RoverClientError,
@@ -89,7 +91,7 @@ pub async fn run(
         },
     )
     .await?;
-    get_check_response_from_data(data, graph_ref, subgraph)
+    get_check_response_from_data(data, graph_ref, subgraph, input.include_contract_checks)
 }
 
 fn get_target_url_from_status_data(
@@ -106,6 +108,7 @@ fn get_check_response_from_data(
     data: QueryResponseData,
     graph_ref: GraphRef,
     subgraph: String,
+    include_contract_checks: bool,
 ) -> Result<CheckWorkflowResponse, RoverClientError> {
     let graph = data.graph.ok_or(RoverClientError::GraphNotFound {
         graph_ref: graph_ref.clone(),
@@ -115,6 +118,14 @@ fn get_check_response_from_data(
         .ok_or(RoverClientError::GraphNotFound {
             graph_ref: graph_ref.clone(),
         })?;
+
+    let maybe_api_schema_modified = match (
+        check_workflow.base_api_schema_hash.as_deref(),
+        check_workflow.proposed_api_schema_hash.as_deref(),
+    ) {
+        (Some(base), Some(proposed)) => Some(base != proposed),
+        _ => None,
+    };
 
     let mut core_schema_modified = false;
     let mut core_schema_status: Option<CheckTaskStatus> = None;
@@ -149,7 +160,14 @@ fn get_check_response_from_data(
         Vec<SubgraphCheckWorkflowQueryGraphCheckWorkflowTasksOnDownstreamCheckTaskResults>,
     > = None;
 
+    let mut task_summaries = Vec::with_capacity(check_workflow.tasks.len());
+
     for task in check_workflow.tasks {
+        task_summaries.push(CheckTaskSummary {
+            kind: CheckTaskKind::from(&task.on),
+            status: Some(task.status.clone()).into(),
+            target_url: task.target_url.clone(),
+        });
         match task.on {
             CompositionCheckTask(typed_task) => {
                 core_schema_status = Some(Some(task.status).into());
@@ -224,10 +242,26 @@ fn get_check_response_from_data(
         graph_ref.variant()
     );
 
+    let maybe_downstream_response = get_downstream_response_from_result(
+        downstream_status,
+        downstream_target_url,
+        downstream_result,
+        include_contract_checks,
+    );
+    if let Some(downstream_response) = &maybe_downstream_response {
+        downstream_response.apply_status_to(&mut task_summaries);
+    }
+    let downstream_failed = include_contract_checks
+        && maybe_downstream_response
+            .as_ref()
+            .map(DownstreamCheckResponse::has_blocking_failure)
+            .unwrap_or(false);
+
     let check_response = CheckWorkflowResponse {
         default_target_url,
         maybe_core_schema_modified: Some(core_schema_modified),
         maybe_core_schema_status: core_schema_status,
+        maybe_api_schema_modified,
         maybe_operations_response: get_operations_response_from_result(
             operations_target_url,
             number_of_checked_operations,
@@ -249,20 +283,33 @@ fn get_check_response_from_data(
             custom_target_url,
             custom_result,
         ),
-        maybe_downstream_response: get_downstream_response_from_result(
-            downstream_status,
-            downstream_target_url,
-            downstream_result,
-        ),
+        maybe_downstream_response,
+        task_summaries,
     };
 
     match check_workflow.status {
-        CheckWorkflowStatus::PASSED => Ok(check_response),
-        CheckWorkflowStatus::FAILED => Err(RoverClientError::CheckWorkflowFailure {
-            graph_ref,
-            check_response: Box::new(check_response),
-        }),
+        CheckWorkflowStatus::PASSED if !downstream_failed => Ok(check_response),
+        CheckWorkflowStatus::PASSED | CheckWorkflowStatus::FAILED => {
+            Err(RoverClientError::CheckWorkflowFailure {
+                graph_ref,
+                check_response: Box::new(check_response),
+            })
+        }
         _ => Err(RoverClientError::UnknownCheckWorkflowStatus),
+    }
+}
+
+impl From<&SubgraphCheckWorkflowQueryGraphCheckWorkflowTasksOn> for CheckTaskKind {
+    fn from(task: &SubgraphCheckWorkflowQueryGraphCheckWorkflowTasksOn) -> Self {
+        match task {
+            CompositionCheckTask(_) => CheckTaskKind::Build,
+            FilterCheckTask => CheckTaskKind::ContractFilter,
+            OperationsCheckTask(_) => CheckTaskKind::Operations,
+            LintCheckTask(_) => CheckTaskKind::Lint,
+            ProposalsCheckTask(_) => CheckTaskKind::Proposals,
+            CustomCheckTask(_) => CheckTaskKind::Custom,
+            DownstreamCheckTask(_) => CheckTaskKind::Downstream,
+        }
     }
 }
 
@@ -405,6 +452,8 @@ fn get_proposals_response_from_result(
                 severity_level: severity,
                 proposal_coverage: coverage,
                 related_proposals,
+                has_exceeded_max_diffs: result.has_exceeded_max_diffs,
+                overridden: result.did_override_proposals_check_task,
             })
         }
         None => None,
@@ -455,30 +504,36 @@ fn get_downstream_response_from_result(
     results: Option<
         Vec<SubgraphCheckWorkflowQueryGraphCheckWorkflowTasksOnDownstreamCheckTaskResults>,
     >,
+    escalate_blocking_failures: bool,
 ) -> Option<DownstreamCheckResponse> {
-    match results {
-        Some(results) => {
-            let blocking_variants = results
-                .iter()
-                .filter(|result| result.fails_upstream_workflow.unwrap_or(false))
-                .map(|result| result.downstream_variant_name.clone())
-                .collect();
-            Some(DownstreamCheckResponse {
-                task_status: task_status.into(),
-                target_url,
-                blocking_variants,
-            })
+    let variants: Vec<DownstreamVariantCheckResult> =
+        results?.into_iter().map(Into::into).collect();
+    Some(if escalate_blocking_failures {
+        DownstreamCheckResponse::new(variants, task_status.into(), target_url)
+    } else {
+        // Studio's own status for the task, which is what the command goes by when it isn't
+        // asked to look past it.
+        DownstreamCheckResponse {
+            task_status: task_status.into(),
+            target_url,
+            variants,
         }
-        None => None,
-    }
+    })
 }
 
 #[cfg(test)]
 #[expect(clippy::panic)]
 mod tests {
-    use serde_json::json;
+    use rstest::{fixture, rstest};
+    use serde_json::{json, Value};
+    use speculoos::prelude::*;
 
     use super::*;
+
+    #[fixture]
+    fn graph_ref() -> GraphRef {
+        GraphRef::new("test-graph", Some("test-variant")).unwrap()
+    }
 
     #[tokio::test]
     async fn run_points_to_studio_when_result_fetch_fails() {
@@ -527,6 +582,7 @@ mod tests {
         let input = CheckWorkflowInput {
             graph_ref: "test-graph@test-variant".parse().unwrap(),
             workflow_id: "test-workflow".to_string(),
+            include_contract_checks: false,
             checks_timeout_seconds: 30,
         };
 
@@ -555,13 +611,12 @@ mod tests {
         .unwrap()
     }
 
-    #[test]
-    fn test_get_check_response_from_data_with_passed_status() {
+    #[rstest]
+    fn test_get_check_response_from_data_with_passed_status(graph_ref: GraphRef) {
         let data = create_check_workflow_data(CheckWorkflowStatus::PASSED, json!([]));
-        let graph_ref = "test-graph@test-variant".parse().unwrap();
         let subgraph = "test-subgraph".to_string();
 
-        let result = get_check_response_from_data(data, graph_ref, subgraph);
+        let result = get_check_response_from_data(data, graph_ref, subgraph, true);
 
         assert!(result.is_ok());
         let response = result.unwrap();
@@ -577,13 +632,12 @@ mod tests {
         assert!(response.maybe_downstream_response.is_none());
     }
 
-    #[test]
-    fn test_get_check_response_from_data_with_failed_status() {
+    #[rstest]
+    fn test_get_check_response_from_data_with_failed_status(graph_ref: GraphRef) {
         let data = create_check_workflow_data(CheckWorkflowStatus::FAILED, json!([]));
-        let graph_ref: GraphRef = "test-graph@test-variant".parse().unwrap();
         let subgraph = "test-subgraph".to_string();
 
-        let result = get_check_response_from_data(data, graph_ref.clone(), subgraph);
+        let result = get_check_response_from_data(data, graph_ref.clone(), subgraph, true);
 
         assert!(result.is_err());
         match result.unwrap_err() {
@@ -601,8 +655,39 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_get_check_response_preserves_composition_task_status() {
+    #[rstest]
+    #[case::hashes_differ(json!("aaa"), json!("bbb"), Some(true))]
+    #[case::hashes_match(json!("aaa"), json!("aaa"), Some(false))]
+    #[case::build_not_yet_succeeded(json!("aaa"), json!(null), None)]
+    #[case::no_base_hash(json!(null), json!("bbb"), None)]
+    fn test_get_check_response_compares_api_schema_hashes(
+        graph_ref: GraphRef,
+        #[case] base_api_schema_hash: serde_json::Value,
+        #[case] proposed_api_schema_hash: serde_json::Value,
+        #[case] expected: Option<bool>,
+    ) {
+        let data: QueryResponseData = serde_json::from_value(json!({
+            "graph": {
+                "checkWorkflow": {
+                    "id": "test-workflow",
+                    "status": CheckWorkflowStatus::PASSED,
+                    "baseApiSchemaHash": base_api_schema_hash,
+                    "proposedApiSchemaHash": proposed_api_schema_hash,
+                    "tasks": []
+                }
+            }
+        }))
+        .unwrap();
+
+        let response =
+            get_check_response_from_data(data, graph_ref, "test-subgraph".to_string(), true)
+                .unwrap();
+
+        assert_eq!(response.maybe_api_schema_modified, expected);
+    }
+
+    #[rstest]
+    fn test_get_check_response_preserves_composition_task_status(graph_ref: GraphRef) {
         let data = create_check_workflow_data(
             CheckWorkflowStatus::PASSED,
             json!([
@@ -616,10 +701,10 @@ mod tests {
                 }
             ]),
         );
-        let graph_ref: GraphRef = "test-graph@test-variant".parse().unwrap();
 
         let response =
-            get_check_response_from_data(data, graph_ref, "test-subgraph".to_string()).unwrap();
+            get_check_response_from_data(data, graph_ref, "test-subgraph".to_string(), true)
+                .unwrap();
 
         assert_eq!(
             response.maybe_core_schema_status,
@@ -627,8 +712,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_get_check_response_from_data_with_composition_errors() {
+    #[rstest]
+    fn test_get_check_response_from_data_with_composition_errors(graph_ref: GraphRef) {
         let data = create_check_workflow_data(
             CheckWorkflowStatus::FAILED,
             json!([
@@ -651,10 +736,9 @@ mod tests {
                 }
             ]),
         );
-        let graph_ref: GraphRef = "test-graph@test-variant".parse().unwrap();
         let subgraph = "test-subgraph".to_string();
 
-        let result = get_check_response_from_data(data, graph_ref.clone(), subgraph.clone());
+        let result = get_check_response_from_data(data, graph_ref.clone(), subgraph.clone(), true);
 
         assert!(result.is_err());
         match result.unwrap_err() {
@@ -671,8 +755,92 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_get_check_response_from_data_with_null_operations_result() {
+    #[rstest]
+    #[case::exceeded(json!(true), Some(true))]
+    #[case::not_exceeded(json!(false), Some(false))]
+    #[case::checked_before_studio_reported_it(Value::Null, None)]
+    fn test_get_check_response_carries_proposals_max_diffs_exceeded(
+        graph_ref: GraphRef,
+        #[case] has_exceeded_max_diffs: Value,
+        #[case] expected: Option<bool>,
+    ) {
+        let data = create_check_workflow_data(
+            CheckWorkflowStatus::PASSED,
+            json!([
+                {
+                    "__typename": "ProposalsCheckTask",
+                    "status": "PASSED",
+                    "targetURL": "https://studio.apollographql.com/graph/test-graph/variant/test-variant/proposal/abc",
+                    "didOverrideProposalsCheckTask": false,
+                    "hasExceededMaxDiffs": has_exceeded_max_diffs,
+                    "proposalCoverage": "NONE",
+                    "relatedProposalResults": [],
+                    "severityLevel": "WARN"
+                }
+            ]),
+        );
+
+        let response =
+            get_check_response_from_data(data, graph_ref, "test-subgraph".to_string(), true)
+                .unwrap();
+
+        assert_that!(response.maybe_proposals_response).is_equal_to(Some(ProposalsCheckResponse {
+            task_status: CheckTaskStatus::PASSED,
+            severity_level: ProposalsCheckSeverityLevel::WARN,
+            proposal_coverage: ProposalsCoverage::NONE,
+            target_url: Some(
+                "https://studio.apollographql.com/graph/test-graph/variant/test-variant/proposal/abc"
+                    .to_string(),
+            ),
+            related_proposals: vec![],
+            has_exceeded_max_diffs: expected,
+            overridden: false,
+        }));
+    }
+
+    #[rstest]
+    #[case::overridden(true)]
+    #[case::not_overridden(false)]
+    fn test_get_check_response_carries_proposals_override(
+        graph_ref: GraphRef,
+        #[case] did_override: bool,
+    ) {
+        let data = create_check_workflow_data(
+            CheckWorkflowStatus::PASSED,
+            json!([
+                {
+                    "__typename": "ProposalsCheckTask",
+                    "status": "PASSED",
+                    "targetURL": "https://studio.apollographql.com/graph/test-graph/variant/test-variant/proposal/abc",
+                    "didOverrideProposalsCheckTask": did_override,
+                    "hasExceededMaxDiffs": false,
+                    "proposalCoverage": "NONE",
+                    "relatedProposalResults": [],
+                    "severityLevel": "ERROR"
+                }
+            ]),
+        );
+
+        let response =
+            get_check_response_from_data(data, graph_ref, "test-subgraph".to_string(), true)
+                .unwrap();
+
+        assert_that!(response.maybe_proposals_response).is_equal_to(Some(ProposalsCheckResponse {
+            task_status: CheckTaskStatus::PASSED,
+            severity_level: ProposalsCheckSeverityLevel::ERROR,
+            proposal_coverage: ProposalsCoverage::NONE,
+            target_url: Some(
+                "https://studio.apollographql.com/graph/test-graph/variant/test-variant/proposal/abc"
+                    .to_string(),
+            ),
+            related_proposals: vec![],
+            has_exceeded_max_diffs: Some(false),
+            overridden: did_override,
+        }));
+    }
+
+    #[rstest]
+    fn test_get_check_response_from_data_with_null_operations_result(graph_ref: GraphRef) {
         let data = create_check_workflow_data(
             CheckWorkflowStatus::PASSED,
             json!([
@@ -685,10 +853,9 @@ mod tests {
                 }
             ]),
         );
-        let graph_ref: GraphRef = "test-graph@test-variant".parse().unwrap();
         let subgraph = "test-subgraph".to_string();
 
-        let result = get_check_response_from_data(data, graph_ref, subgraph);
+        let result = get_check_response_from_data(data, graph_ref, subgraph, true);
 
         // Should succeed instead of returning MalformedResponse error
         assert!(result.is_ok());
@@ -698,8 +865,8 @@ mod tests {
         assert!(response.maybe_operations_response.is_none());
     }
 
-    #[test]
-    fn test_get_check_response_from_data_with_null_lint_result() {
+    #[rstest]
+    fn test_get_check_response_from_data_with_null_lint_result(graph_ref: GraphRef) {
         let data = create_check_workflow_data(
             CheckWorkflowStatus::PASSED,
             json!([
@@ -713,10 +880,9 @@ mod tests {
             ]),
         );
 
-        let graph_ref: GraphRef = "test-graph@test-variant".parse().unwrap();
         let subgraph = "test-subgraph".to_string();
 
-        let result = get_check_response_from_data(data, graph_ref, subgraph);
+        let result = get_check_response_from_data(data, graph_ref, subgraph, true);
 
         // Should succeed instead of returning MalformedResponse error
         assert!(result.is_ok());
@@ -724,5 +890,501 @@ mod tests {
 
         // Lint response should be None since result was null
         assert!(response.maybe_lint_response.is_none());
+    }
+
+    /// Without `--include-contract-checks` the command goes by the workflow's own
+    /// status, so a blocking contract variant that has failed is reported and does not fail it,
+    /// and the downstream task keeps the status Studio gave it.
+    #[rstest]
+    fn blocking_downstream_failure_does_not_fail_the_check_unless_asked(graph_ref: GraphRef) {
+        let data = create_check_workflow_data(
+            CheckWorkflowStatus::PASSED,
+            json!([
+                {
+                    "__typename": "DownstreamCheckTask",
+                    "id": "downstream-task",
+                    "status": "PASSED",
+                    "targetURL": "https://studio.apollographql.com/graph/test-graph/checks/downstream",
+                    "results": [
+                        {
+                            "__typename": "DownstreamCheckResult",
+                            "blocking": true,
+                            "downstreamGraphID": "test-graph",
+                            "downstreamVariantName": "mobile",
+                            "downstreamWorkflow": { "status": "FAILED" },
+                            "failsUpstreamWorkflow": null
+                        }
+                    ]
+                }
+            ]),
+        );
+
+        let response =
+            get_check_response_from_data(data, graph_ref, "test-subgraph".to_string(), false)
+                .unwrap();
+
+        let expected = DownstreamCheckResponse {
+            task_status: CheckTaskStatus::PASSED,
+            target_url: Some(
+                "https://studio.apollographql.com/graph/test-graph/checks/downstream".to_string(),
+            ),
+            variants: vec![DownstreamVariantCheckResult {
+                graph_id: "test-graph".to_string(),
+                variant_name: "mobile".to_string(),
+                blocking: true,
+                fails_upstream_workflow: None,
+                status: CheckTaskStatus::FAILED,
+            }],
+        };
+        assert_that!(&response.maybe_downstream_response).is_equal_to(Some(expected));
+    }
+
+    /// A blocking downstream contract workflow that has actually failed makes the
+    /// check fail even though the overall workflow status (and the downstream
+    /// task's own aggregate status) both still report PASSED -- Studio's aggregate
+    /// status can lag behind the per-variant data in the same response. Mirrors
+    /// `blocking_downstream_workflow_failure_fails_the_check` in
+    /// `crates/rover-client/src/operations/graph/check_workflow/runner.rs`.
+    #[rstest]
+    fn downstream_result_maps_into_shared_variant_shape(graph_ref: GraphRef) {
+        let data = create_check_workflow_data(
+            CheckWorkflowStatus::PASSED,
+            json!([
+                {
+                    "__typename": "DownstreamCheckTask",
+                    "id": "downstream-task",
+                    "status": "PASSED",
+                    "targetURL": "https://studio.apollographql.com/graph/test-graph/checks/downstream",
+                    "results": [
+                        {
+                            "__typename": "DownstreamCheckResult",
+                            "blocking": true,
+                            "downstreamGraphID": "test-graph",
+                            "downstreamVariantName": "mobile",
+                            "downstreamWorkflow": { "status": "FAILED" },
+                            "failsUpstreamWorkflow": true
+                        }
+                    ]
+                }
+            ]),
+        );
+        let subgraph = "test-subgraph".to_string();
+
+        let result = get_check_response_from_data(data, graph_ref.clone(), subgraph, true);
+
+        assert_that!(&result).is_err();
+        match result.unwrap_err() {
+            RoverClientError::CheckWorkflowFailure {
+                graph_ref: returned_graph_ref,
+                check_response,
+            } => {
+                assert_that!(&returned_graph_ref).is_equal_to(&graph_ref);
+                let expected = DownstreamCheckResponse {
+                    task_status: CheckTaskStatus::FAILED,
+                    target_url: Some(
+                        "https://studio.apollographql.com/graph/test-graph/checks/downstream"
+                            .to_string(),
+                    ),
+                    variants: vec![DownstreamVariantCheckResult {
+                        graph_id: "test-graph".to_string(),
+                        variant_name: "mobile".to_string(),
+                        blocking: true,
+                        fails_upstream_workflow: Some(true),
+                        status: CheckTaskStatus::FAILED,
+                    }],
+                };
+                assert_that!(&check_response.maybe_downstream_response).is_equal_to(Some(expected));
+            }
+            other => panic!("Expected CheckWorkflowFailure error, got {other:?}"),
+        }
+    }
+
+    /// Mirrors `downstream_result_maps_into_shared_variant_shape`, but isolates the
+    /// *other* half of `has_blocking_failure`'s OR: `blocking: false` and
+    /// `status: PASSED` mean the `blocking && FAILED` predicate can't be what fails
+    /// the check here -- only `fails_upstream_workflow` can.
+    #[rstest]
+    fn fails_upstream_workflow_alone_fails_the_check(graph_ref: GraphRef) {
+        let data = create_check_workflow_data(
+            CheckWorkflowStatus::PASSED,
+            json!([
+                {
+                    "__typename": "DownstreamCheckTask",
+                    "id": "downstream-task",
+                    "status": "PASSED",
+                    "targetURL": "https://studio.apollographql.com/graph/test-graph/checks/downstream",
+                    "results": [
+                        {
+                            "__typename": "DownstreamCheckResult",
+                            "blocking": false,
+                            "downstreamGraphID": "test-graph",
+                            "downstreamVariantName": "mobile",
+                            "downstreamWorkflow": { "status": "PASSED" },
+                            "failsUpstreamWorkflow": true
+                        }
+                    ]
+                }
+            ]),
+        );
+        let subgraph = "test-subgraph".to_string();
+
+        let result = get_check_response_from_data(data, graph_ref.clone(), subgraph, true);
+
+        assert_that!(&result).is_err();
+        match result.unwrap_err() {
+            RoverClientError::CheckWorkflowFailure {
+                graph_ref: returned_graph_ref,
+                check_response,
+            } => {
+                assert_that!(&returned_graph_ref).is_equal_to(&graph_ref);
+                let expected = DownstreamCheckResponse {
+                    task_status: CheckTaskStatus::FAILED,
+                    target_url: Some(
+                        "https://studio.apollographql.com/graph/test-graph/checks/downstream"
+                            .to_string(),
+                    ),
+                    variants: vec![DownstreamVariantCheckResult {
+                        graph_id: "test-graph".to_string(),
+                        variant_name: "mobile".to_string(),
+                        blocking: false,
+                        fails_upstream_workflow: Some(true),
+                        status: CheckTaskStatus::PASSED,
+                    }],
+                };
+                assert_that!(&check_response.maybe_downstream_response).is_equal_to(Some(expected));
+            }
+            other => panic!("Expected CheckWorkflowFailure error, got {other:?}"),
+        }
+    }
+
+    /// The server can report the `DownstreamCheckTask` itself as `FAILED` for
+    /// reasons that don't make any individual variant a blocking failure (e.g. a
+    /// non-blocking contract variant failing). That alone shouldn't fail the check
+    /// -- only `has_blocking_failure` should.
+    #[rstest]
+    fn non_blocking_task_failure_does_not_fail_the_check(graph_ref: GraphRef) {
+        let data = create_check_workflow_data(
+            CheckWorkflowStatus::PASSED,
+            json!([
+                {
+                    "__typename": "DownstreamCheckTask",
+                    "id": "downstream-task",
+                    "status": "FAILED",
+                    "targetURL": "https://studio.apollographql.com/graph/test-graph/checks/downstream",
+                    "results": [
+                        {
+                            "__typename": "DownstreamCheckResult",
+                            "blocking": false,
+                            "downstreamGraphID": "test-graph",
+                            "downstreamVariantName": "mobile",
+                            "downstreamWorkflow": { "status": "FAILED" },
+                            "failsUpstreamWorkflow": false
+                        }
+                    ]
+                }
+            ]),
+        );
+        let subgraph = "test-subgraph".to_string();
+
+        let response = get_check_response_from_data(data, graph_ref, subgraph, true).unwrap();
+
+        let expected = DownstreamCheckResponse {
+            task_status: CheckTaskStatus::FAILED,
+            target_url: Some(
+                "https://studio.apollographql.com/graph/test-graph/checks/downstream".to_string(),
+            ),
+            variants: vec![DownstreamVariantCheckResult {
+                graph_id: "test-graph".to_string(),
+                variant_name: "mobile".to_string(),
+                blocking: false,
+                fails_upstream_workflow: Some(false),
+                status: CheckTaskStatus::FAILED,
+            }],
+        };
+        assert_that!(&response.maybe_downstream_response).is_equal_to(Some(expected));
+    }
+
+    #[rstest]
+    #[case::failed(Some("FAILED"), CheckTaskStatus::FAILED)]
+    #[case::passed(Some("PASSED"), CheckTaskStatus::PASSED)]
+    #[case::pending(Some("PENDING"), CheckTaskStatus::PENDING)]
+    #[case::not_yet_initialized(None, CheckTaskStatus::PENDING)]
+    #[case::unrecognized_status(Some("SOME_FUTURE_STATUS"), CheckTaskStatus::PENDING)]
+    fn downstream_variant_status_mapping(
+        graph_ref: GraphRef,
+        #[case] downstream_workflow_status: Option<&str>,
+        #[case] expected_status: CheckTaskStatus,
+    ) {
+        let downstream_workflow = match downstream_workflow_status {
+            Some(status) => json!({ "status": status }),
+            None => Value::Null,
+        };
+        let data = create_check_workflow_data(
+            CheckWorkflowStatus::PASSED,
+            json!([
+                {
+                    "__typename": "DownstreamCheckTask",
+                    "id": "downstream-task",
+                    "status": "PASSED",
+                    "targetURL": null,
+                    "results": [
+                        {
+                            "__typename": "DownstreamCheckResult",
+                            // Non-blocking, so a FAILED case here doesn't also trip
+                            // the check-failure behavior covered by other tests.
+                            "blocking": false,
+                            "downstreamGraphID": "test-graph",
+                            "downstreamVariantName": "mobile",
+                            "downstreamWorkflow": downstream_workflow,
+                            "failsUpstreamWorkflow": null
+                        }
+                    ]
+                }
+            ]),
+        );
+        let subgraph = "test-subgraph".to_string();
+
+        let response = get_check_response_from_data(data, graph_ref, subgraph, true).unwrap();
+
+        let expected = DownstreamCheckResponse {
+            task_status: CheckTaskStatus::PASSED,
+            target_url: None,
+            variants: vec![DownstreamVariantCheckResult {
+                graph_id: "test-graph".to_string(),
+                variant_name: "mobile".to_string(),
+                blocking: false,
+                fails_upstream_workflow: None,
+                status: expected_status,
+            }],
+        };
+        assert_that!(&response.maybe_downstream_response).is_equal_to(Some(expected));
+    }
+
+    fn expect_check_workflow_failure(
+        result: Result<CheckWorkflowResponse, RoverClientError>,
+    ) -> (String, CheckWorkflowResponse) {
+        match result {
+            Err(error @ RoverClientError::CheckWorkflowFailure { .. }) => {
+                let message = error.to_string();
+                let RoverClientError::CheckWorkflowFailure { check_response, .. } = error else {
+                    unreachable!()
+                };
+                (message, *check_response)
+            }
+            other => panic!("Expected CheckWorkflowFailure error, got {other:?}"),
+        }
+    }
+
+    /// The build task failed but Studio returned no composition errors for it, so every task
+    /// depending on it is blocked. The failure must be attributed to the build, not reported as
+    /// an unknown task.
+    #[rstest]
+    fn build_failure_without_composition_errors_names_the_build_task(graph_ref: GraphRef) {
+        let data = create_check_workflow_data(
+            CheckWorkflowStatus::FAILED,
+            json!([
+                {
+                    "__typename": "CompositionCheckTask",
+                    "status": "FAILED",
+                    "targetURL": "https://studio.example/checks/build",
+                    "coreSchemaModified": false,
+                    "result": null
+                },
+                {
+                    "__typename": "OperationsCheckTask",
+                    "status": "BLOCKED",
+                    "targetURL": null,
+                    "result": null
+                },
+                {
+                    "__typename": "ProposalsCheckTask",
+                    "status": "BLOCKED",
+                    "targetURL": "https://studio.example/checks/proposals",
+                    "didOverrideProposalsCheckTask": false,
+                    "proposalCoverage": "PENDING",
+                    "relatedProposalResults": [],
+                    "severityLevel": "ERROR"
+                }
+            ]),
+        );
+
+        let (message, response) = expect_check_workflow_failure(get_check_response_from_data(
+            data,
+            graph_ref,
+            "test-subgraph".to_string(),
+            true,
+        ));
+
+        assert_that!(message).is_equal_to(
+            "The changes in the schema you proposed caused build checks to fail.".to_string(),
+        );
+        assert_that!(response.maybe_core_schema_status).is_equal_to(Some(CheckTaskStatus::FAILED));
+        assert_that!(response.task_summaries).is_equal_to(vec![
+            CheckTaskSummary {
+                kind: CheckTaskKind::Build,
+                status: CheckTaskStatus::FAILED,
+                target_url: Some("https://studio.example/checks/build".to_string()),
+            },
+            CheckTaskSummary {
+                kind: CheckTaskKind::Operations,
+                status: CheckTaskStatus::BLOCKED,
+                target_url: None,
+            },
+            CheckTaskSummary {
+                kind: CheckTaskKind::Proposals,
+                status: CheckTaskStatus::BLOCKED,
+                target_url: Some("https://studio.example/checks/proposals".to_string()),
+            },
+        ]);
+    }
+
+    /// Rover queries no fields of the contract filter task, but its status alone is enough to
+    /// name it as the task that failed.
+    #[rstest]
+    fn failed_contract_filter_task_is_named(graph_ref: GraphRef) {
+        let data = create_check_workflow_data(
+            CheckWorkflowStatus::FAILED,
+            json!([
+                {
+                    "__typename": "FilterCheckTask",
+                    "status": "FAILED",
+                    "targetURL": "https://studio.example/checks/filter"
+                }
+            ]),
+        );
+
+        let (message, response) = expect_check_workflow_failure(get_check_response_from_data(
+            data,
+            graph_ref,
+            "test-subgraph".to_string(),
+            true,
+        ));
+
+        assert_that!(message).is_equal_to(
+            "The changes in the schema you proposed caused contract filter checks to fail."
+                .to_string(),
+        );
+        assert_that!(response.failed_tasks()).is_equal_to(vec![CheckTaskKind::ContractFilter]);
+    }
+
+    /// A task Studio reports as failed without a result has no response section, but must
+    /// still be named, alongside the other failures, in a stable order.
+    #[rstest]
+    fn multiple_failures_including_ones_without_results_are_all_named(graph_ref: GraphRef) {
+        let data = create_check_workflow_data(
+            CheckWorkflowStatus::FAILED,
+            json!([
+                {
+                    "__typename": "CustomCheckTask",
+                    "status": "FAILED",
+                    "targetURL": null,
+                    "result": null
+                },
+                {
+                    "__typename": "OperationsCheckTask",
+                    "status": "FAILED",
+                    "targetURL": null,
+                    "result": null
+                },
+                {
+                    "__typename": "CompositionCheckTask",
+                    "status": "FAILED",
+                    "targetURL": null,
+                    "coreSchemaModified": false,
+                    "result": {
+                        "__typename": "CompositionCheckResult",
+                        "errors": []
+                    }
+                }
+            ]),
+        );
+
+        let (message, response) = expect_check_workflow_failure(get_check_response_from_data(
+            data,
+            graph_ref,
+            "test-subgraph".to_string(),
+            true,
+        ));
+
+        assert_that!(message).is_equal_to(
+            "The changes in the schema you proposed caused build, operation and custom checks to fail."
+                .to_string(),
+        );
+        assert_that!(response.maybe_operations_response).is_none();
+        assert_that!(response.maybe_custom_response).is_none();
+    }
+
+    /// A task type missing from Rover's copy of the Studio schema can't reach the check report
+    /// as an unrecognized task: the response fails to parse instead.
+    #[test]
+    fn task_type_missing_from_the_schema_fails_to_parse() {
+        let parsed = serde_json::from_value::<QueryResponseData>(json!({
+            "graph": {
+                "checkWorkflow": {
+                    "status": "FAILED",
+                    "tasks": [
+                        { "__typename": "SomeFutureCheckTask", "status": "FAILED", "targetURL": null }
+                    ]
+                }
+            }
+        }));
+
+        // serde lists the known variants in the order the schema declares them, and that order
+        // shifts whenever the schema is refreshed from Studio, so compare them as a sorted set.
+        let message = parsed.map(|_| ()).unwrap_err().to_string();
+        let (unknown, expected) = message
+            .split_once(", expected one of ")
+            .expect("the error lists the known variants");
+        let mut expected: Vec<&str> = expected.split(", ").collect();
+        expected.sort_unstable();
+        assert_that!(unknown).is_equal_to("unknown variant `SomeFutureCheckTask`");
+        assert_that!(expected).is_equal_to(vec![
+            "`CompositionCheckTask`",
+            "`CustomCheckTask`",
+            "`DownstreamCheckTask`",
+            "`FilterCheckTask`",
+            "`LintCheckTask`",
+            "`OperationsCheckTask`",
+            "`ProposalsCheckTask`",
+        ]);
+    }
+
+    /// A downstream task escalated to a failure by a blocking contract variant reports that
+    /// failure in its task status too, not the status Studio gave the task.
+    #[rstest]
+    fn escalated_downstream_failure_is_reflected_in_the_task_status(graph_ref: GraphRef) {
+        let data = create_check_workflow_data(
+            CheckWorkflowStatus::PASSED,
+            json!([
+                {
+                    "__typename": "DownstreamCheckTask",
+                    "status": "PASSED",
+                    "targetURL": "https://studio.example/checks/downstream",
+                    "results": [
+                        {
+                            "__typename": "DownstreamCheckResult",
+                            "blocking": true,
+                            "downstreamGraphID": "test-graph",
+                            "downstreamVariantName": "mobile",
+                            "downstreamWorkflow": { "status": "FAILED" },
+                            "failsUpstreamWorkflow": null
+                        }
+                    ]
+                }
+            ]),
+        );
+
+        let (_, response) = expect_check_workflow_failure(get_check_response_from_data(
+            data,
+            graph_ref,
+            "test-subgraph".to_string(),
+            true,
+        ));
+
+        assert_that!(response.task_summaries).is_equal_to(vec![CheckTaskSummary {
+            kind: CheckTaskKind::Downstream,
+            status: CheckTaskStatus::FAILED,
+            target_url: Some("https://studio.example/checks/downstream".to_string()),
+        }]);
     }
 }

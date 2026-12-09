@@ -7,10 +7,10 @@ use std::{
 use calm_io::{stderr, stderrln};
 use camino::Utf8PathBuf;
 use comfy_table::{Attribute::Bold, Cell, CellAlignment::Center};
+use pluralizer::pluralize;
 use rover_client::{
     RoverClientError,
     operations::{
-        api_key::list::ApiKey,
         contract::{describe::ContractDescribeResponse, publish::ContractPublishResponse},
         graph::publish::GraphPublishResponse,
         graph_artifact::{
@@ -33,15 +33,10 @@ use rover_studio::types::GraphRef;
 use serde_json::{Value, json};
 use termimad::{MadSkin, crossterm::style::Attribute::Underlined};
 
-#[cfg(feature = "composition-js")]
-use crate::command::{
-    connector::run::{RunConnector, RunConnectorOutput},
-    supergraph::compose::CompositionOutput,
-};
 use crate::{
     RoverError,
     command::{
-        docs::shortlinks::ShortlinkInfo,
+        docs::shortlinks::ShortlinkInfo, publish_launches_output::PublishLaunchesOutput,
         template::queries::list_templates_for_language::ListTemplatesForLanguageTemplates,
     },
     options::{JsonVersion, ProjectLanguage},
@@ -63,6 +58,49 @@ pub trait CliOutput: Debug + Send {
     /// Process exit code; non-zero causes `rover` to exit with that code.
     fn exit_code(&self) -> i32 {
         0
+    }
+
+    /// Names what this output *is*, for the heading printed above it on a TTY
+    /// and for the `--output <file>` confirmation ("Supergraph Schema was
+    /// printed to ..."). `None` prints neither, which suits output that needs
+    /// no introduction.
+    fn descriptor(&self) -> Option<&str> {
+        None
+    }
+
+    /// Commentary to print to stderr beside the output, in plain mode only.
+    ///
+    /// Composition hints are the motivating case: they belong next to the
+    /// schema, not inside it, and `--format json` already carries them as a
+    /// field, so repeating them on stderr there would be noise.
+    ///
+    /// Return `None`, not `Some("")`, when there is nothing to say. Unlike
+    /// stdout there is no reading under which a blank stderr line is a payload,
+    /// so the dispatcher drops an empty string rather than printing it — an
+    /// implementor that folds over an empty list gets silence instead of the
+    /// bare newline that behaviour used to produce.
+    fn stderr(&self) -> Option<String> {
+        None
+    }
+
+    /// Whether an empty `text()` is still something to print.
+    ///
+    /// The default reads empty as nothing to print rather than a blank line: a
+    /// command whose entire result is "it worked" returns `EmptySuccess` today
+    /// and produces no stdout, so one moving onto the trait should not start
+    /// producing a stray newline.
+    ///
+    /// Return `true` where empty is a payload rather than an absence — a
+    /// command that hands its stdout to a subprocess has nothing left to
+    /// report and still counts as having reported it. In plain mode the
+    /// difference is not only the newline: `--output <file>` writes the file
+    /// for an empty payload and does not create it at all for no payload, so a
+    /// command that has always left a file behind has to say so here.
+    ///
+    /// Plain mode only. `--format json` builds its envelope from `json()` and
+    /// prints whatever `json()` returns.
+    fn prints_empty_output(&self) -> bool {
+        false
     }
 }
 
@@ -91,8 +129,6 @@ pub enum RoverOutput {
     FetchResponse(FetchResponse),
     SupergraphSchema(String),
     JsonSchema(String),
-    #[cfg(feature = "composition-js")]
-    CompositionResult(CompositionOutput),
     SubgraphList(SubgraphListResponse),
     CheckWorkflowResponse(CheckWorkflowResponse),
     AsyncCheckResponse(CheckRequestSuccessResult),
@@ -143,14 +179,6 @@ pub enum RoverOutput {
     MessageResponse {
         msg: String,
     },
-    #[cfg(feature = "composition-js")]
-    ConnectorRunResponse {
-        output: RunConnectorOutput,
-    },
-    #[cfg(feature = "composition-js")]
-    ConnectorTestResponse {
-        output: String,
-    },
     CreateKeyResponse {
         api_key: String,
         key_type: String,
@@ -160,15 +188,19 @@ pub enum RoverOutput {
     DeleteKeyResponse {
         id: String,
     },
-    ListKeysResponse {
-        keys: Vec<ApiKey>,
-    },
     RenameKeyResponse {
         id: String,
         old_name: Option<String>,
         new_name: String,
     },
     CliOutput(Box<dyn CliOutput>),
+}
+
+/// Renders one of `PersistedQueriesOperationCounts`' fields as "N operation(s)"
+/// text, or `None` if the count is zero. Lives here rather than on the
+/// rover-client type itself since it's presentation logic, not client data.
+fn operation_count_str(n: i64) -> Option<String> {
+    (n != 0).then(|| pluralize("operation", n as isize, true))
 }
 
 impl RoverOutput {
@@ -313,7 +345,13 @@ impl RoverOutput {
                     )?;
                 }
 
-                if let Some(launch_cli_copy) = &publish_response.launch_cli_copy {
+                // Skip when `Publish::run` already printed a launch report:
+                // it has its own link, and `launch_cli_copy` is
+                // Studio-authored copy that also includes the launch URL --
+                // printing both repeats it.
+                if !PublishLaunchesOutput::new(publish_response).reports_launches()
+                    && let Some(launch_cli_copy) = &publish_response.launch_cli_copy
+                {
                     stderrln!("{}", launch_cli_copy)?;
                 }
 
@@ -386,23 +424,6 @@ impl RoverOutput {
             }
             RoverOutput::SupergraphSchema(csdl) => Some((csdl).to_string()),
             RoverOutput::JsonSchema(schema) => Some(schema.clone()),
-            #[cfg(feature = "composition-js")]
-            RoverOutput::CompositionResult(composition_output) => {
-                let warn_prefix = Style::HintPrefix.paint("HINT:");
-
-                let hints_string =
-                    composition_output
-                        .hints
-                        .iter()
-                        .fold(String::new(), |mut output, hint| {
-                            let _ = writeln!(output, "{} {}", warn_prefix, hint.message);
-                            output
-                        });
-
-                stderrln!("{}", hints_string)?;
-
-                Some((composition_output.supergraph_sdl).to_string())
-            }
             RoverOutput::SubgraphList(details) => {
                 let mut table = table::get_table();
 
@@ -471,7 +492,9 @@ impl RoverOutput {
                     "Successfully created a new project from the '{template_id}' template in {path}\n Read the generated '{readme}' file for next steps.\n{forum_call_to_action}"
                 ))
             }
-            RoverOutput::CheckWorkflowResponse(check_response) => Some(check_response.get_output()),
+            RoverOutput::CheckWorkflowResponse(check_response) => {
+                Some(crate::command::check_output::CheckWorkflowOutput(check_response).text())
+            }
             RoverOutput::AsyncCheckResponse(check_response) => Some(format!(
                 "Check successfully started with workflow ID: {}\nView full details at {}",
                 check_response.workflow_id, check_response.target_url
@@ -490,9 +513,16 @@ impl RoverOutput {
                 serde_json::to_string_pretty(introspection_response).map_err(io::Error::other)?,
             ),
             RoverOutput::ErrorExplanation(explanation) => {
-                // underline bolded md
-                let mut skin = MadSkin::default();
-                skin.bold.add_attr(Underlined);
+                // underline bolded md, unless color is off: a skin's styling
+                // is ANSI escapes, which `NO_COLOR`/`--no-color` and a piped
+                // stdout all ask us not to write
+                let skin = if rover_std::is_no_color_set() {
+                    MadSkin::no_style()
+                } else {
+                    let mut skin = MadSkin::default();
+                    skin.bold.add_attr(Underlined);
+                    skin
+                };
 
                 Some(format!("{}", skin.inline(explanation)))
             }
@@ -523,9 +553,9 @@ impl RoverOutput {
                     let mut result = "Successfully ".to_string();
 
                     result.push_str(&match (
-                            response.operation_counts.added_str().map(|s| Style::Command.paint(s)),
-                            response.operation_counts.updated_str().map(|s| Style::Command.paint(s)),
-                            response.operation_counts.removed_str().map(|s| Style::Command.paint(s)),
+                            operation_count_str(response.operation_counts.added).map(|s| Style::Command.paint(s)),
+                            operation_count_str(response.operation_counts.updated).map(|s| Style::Command.paint(s)),
+                            operation_count_str(response.operation_counts.removed).map(|s| Style::Command.paint(s)),
                         ) {
                             (Some(added), Some(updated), Some(removed)) => format!(
                                 "added {added}, updated {updated}, and removed {removed}, creating"
@@ -569,12 +599,6 @@ impl RoverOutput {
             }
             RoverOutput::EmptySuccess => None,
             RoverOutput::MessageResponse { msg } => Some(msg.into()),
-            #[cfg(feature = "composition-js")]
-            RoverOutput::ConnectorRunResponse { output } => {
-                Some(RunConnector::format_output(output))
-            }
-            #[cfg(feature = "composition-js")]
-            RoverOutput::ConnectorTestResponse { output } => Some(output.into()),
             RoverOutput::CreateKeyResponse {
                 api_key,
                 key_type,
@@ -593,22 +617,6 @@ impl RoverOutput {
             RoverOutput::DeleteKeyResponse { id } => {
                 stderrln!("Deleted API Key {id}")?;
                 None
-            }
-            RoverOutput::ListKeysResponse { keys } => {
-                let mut table = table::get_table();
-
-                table.set_header(vec!["ID", "Name", "Created At", "Expires At"]);
-                for key in keys {
-                    table.add_row(vec![
-                        key.id.clone(),
-                        key.name.clone().unwrap_or(String::new()),
-                        key.created_at.to_string(),
-                        key.expires_at
-                            .map(|timestamp| timestamp.to_string())
-                            .unwrap_or_else(|| "Never".to_string()),
-                    ]);
-                }
-                Some(format!("{table}"))
             }
             RoverOutput::RenameKeyResponse {
                 id,
@@ -671,7 +679,21 @@ impl RoverOutput {
 
                 Some(output)
             }
-            RoverOutput::CliOutput(cli_output) => Some(cli_output.text()),
+            RoverOutput::CliOutput(cli_output) => {
+                // `Some("")` is nothing to say, not something to say blankly:
+                // folding `writeln!` over an empty list yields it, and printing
+                // it is the bare-newline quirk this arm exists to stop
+                // inheriting.
+                if let Some(stderr) = cli_output.stderr().filter(|s| !s.is_empty()) {
+                    stderrln!("{}", stderr)?;
+                }
+
+                // Empty is not the same as absent: a command that hands its
+                // stdout to a subprocess reports nothing and has still
+                // reported, and `--output <file>` owes it a file.
+                let text = cli_output.text();
+                (!text.is_empty() || cli_output.prints_empty_output()).then_some(text)
+            }
         })
     }
 
@@ -717,21 +739,6 @@ impl RoverOutput {
             RoverOutput::FetchResponse(fetch_response) => json!(fetch_response),
             RoverOutput::SupergraphSchema(csdl) => json!({ "core_schema": csdl }),
             RoverOutput::JsonSchema(schema) => Value::String(schema.clone()),
-            #[cfg(feature = "composition-js")]
-            RoverOutput::CompositionResult(composition_output) => {
-                if let Some(federation_version) = &composition_output.federation_version {
-                    json!({
-                      "core_schema": composition_output.supergraph_sdl,
-                      "hints": composition_output.hints,
-                      "federation_version": federation_version
-                    })
-                } else {
-                    json!({
-                        "core_schema": composition_output.supergraph_sdl,
-                        "hints": composition_output.hints
-                    })
-                }
-            }
             RoverOutput::GraphPublishResponse {
                 graph_ref: _,
                 publish_response,
@@ -754,7 +761,11 @@ impl RoverOutput {
             RoverOutput::TemplateUseSuccess { template_id, path } => {
                 json!({ "template_id": template_id, "path": path })
             }
-            RoverOutput::CheckWorkflowResponse(check_response) => check_response.get_json(),
+            RoverOutput::CheckWorkflowResponse(check_response) => {
+                crate::command::check_output::CheckWorkflowOutput(check_response)
+                    .json()
+                    .unwrap_or(Value::Null)
+            }
             RoverOutput::AsyncCheckResponse(check_response) => check_response.get_json(),
             RoverOutput::LintResponse(lint_response) => lint_response.get_json(),
             RoverOutput::Profiles(profiles) => json!({ "profiles": profiles }),
@@ -807,12 +818,6 @@ impl RoverOutput {
             RoverOutput::MessageResponse { msg } => {
                 json!({ "message": msg })
             }
-            #[cfg(feature = "composition-js")]
-            RoverOutput::ConnectorRunResponse { output } => {
-                json!({ "output": output })
-            }
-            #[cfg(feature = "composition-js")]
-            RoverOutput::ConnectorTestResponse { output } => json!({ "output": output }),
             RoverOutput::CreateKeyResponse {
                 api_key,
                 key_type,
@@ -823,9 +828,6 @@ impl RoverOutput {
             }
             RoverOutput::DeleteKeyResponse { id } => {
                 json!({ "id": id })
-            }
-            RoverOutput::ListKeysResponse { keys } => {
-                json!({ "keys": keys })
             }
             RoverOutput::RenameKeyResponse {
                 id,
@@ -887,7 +889,7 @@ impl RoverOutput {
 
     pub(crate) fn get_json_version(&self) -> JsonVersion {
         match &self {
-            Self::CheckWorkflowResponse(_) => JsonVersion::Two,
+            Self::CheckWorkflowResponse(_) => JsonVersion::Three,
             _ => JsonVersion::default(),
         }
     }
@@ -908,7 +910,7 @@ impl RoverOutput {
         }
         Ok(())
     }
-    pub(crate) const fn descriptor(&self) -> Option<&str> {
+    pub(crate) fn descriptor(&self) -> Option<&str> {
         match &self {
             RoverOutput::ContractDescribe(_) => Some("Configuration Description"),
             RoverOutput::ContractPublish(_) => Some("New Configuration Description"),
@@ -916,10 +918,7 @@ impl RoverOutput {
                 SdlType::Graph | SdlType::Subgraph { .. } => Some("Schema"),
                 SdlType::Supergraph => Some("Supergraph Schema"),
             },
-            #[cfg(feature = "composition-js")]
-            RoverOutput::CompositionResult(_) | RoverOutput::SupergraphSchema(_) => {
-                Some("Supergraph Schema")
-            }
+            RoverOutput::SupergraphSchema(_) => Some("Supergraph Schema"),
             RoverOutput::TemplateUseSuccess { .. } => Some("Project generated"),
             RoverOutput::AsyncCheckResponse(_) => Some("Check Started"),
             RoverOutput::Profiles(_) => Some("Profiles"),
@@ -928,6 +927,7 @@ impl RoverOutput {
             }
             RoverOutput::ReadmeFetchResponse { .. } => Some("Readme"),
             RoverOutput::GraphPublishResponse { .. } => Some("Schema Hash"),
+            RoverOutput::CliOutput(cli_output) => cli_output.descriptor(),
             _ => None,
         }
     }
@@ -953,11 +953,12 @@ mod tests {
         },
         shared::{
             ChangeSeverity, CheckTaskStatus, CheckWorkflowResponse, CustomCheckResponse,
-            Diagnostic, LintCheckResponse, OperationCheckResponse, ProposalsCheckResponse,
-            ProposalsCheckSeverityLevel, ProposalsCoverage, RelatedProposal, SchemaChange, Sdl,
-            SdlType, Violation,
+            Diagnostic, DownstreamLaunch, LaunchStatus, LintCheckResponse, OperationCheckResponse,
+            ProposalsCheckResponse, ProposalsCheckSeverityLevel, ProposalsCoverage,
+            RelatedProposal, SchemaChange, Sdl, SdlType, Violation,
         },
     };
+    use speculoos::prelude::*;
 
     use super::*;
     use crate::options::JsonOutput;
@@ -1235,6 +1236,7 @@ mod tests {
             default_target_url: "https://studio.apollographql.com/graph/my-graph/variant/current/operationsCheck/1".to_string(),
             maybe_core_schema_modified: Some(true),
             maybe_core_schema_status: Some(CheckTaskStatus::PASSED),
+            maybe_api_schema_modified: None,
             maybe_operations_response: Some(OperationCheckResponse::try_new(
                 CheckTaskStatus::PASSED,
                 Some("https://studio.apollographql.com/graph/my-graph/variant/current/operationsCheck/1".to_string()),
@@ -1278,6 +1280,8 @@ mod tests {
                     status: "OPEN".to_string(),
                     display_name: "Mock Proposal".to_string(),
                 }],
+                has_exceeded_max_diffs: Some(false),
+                overridden: false,
             }),
             maybe_custom_response: Some(CustomCheckResponse {
                 task_status: CheckTaskStatus::PASSED,
@@ -1292,16 +1296,18 @@ mod tests {
                 ],
             }),
             maybe_downstream_response: None,
+            task_summaries: Vec::new(),
         };
 
         let actual_json =
             JsonOutput::from(&RoverOutput::CheckWorkflowResponse(mock_check_response));
         let expected_json = json!(
         {
-            "json_version": "2",
+            "json_version": "3",
             "data": {
                 "success": true,
                 "core_schema_modified": true,
+                "task_statuses": [],
                 "tasks": {
                     "custom": {
                         "target_url": "https://studio.apollographql.com/graph/my-graph/variant/current/custom/1",
@@ -1351,6 +1357,8 @@ mod tests {
                         "warnings_count": 1
                     },
                     "proposals": {
+                        "has_exceeded_max_diffs": false,
+                        "overridden": false,
                         "proposal_coverage": "NONE",
                         "related_proposals": [
                             {
@@ -1377,6 +1385,7 @@ mod tests {
                     .to_string(),
             maybe_core_schema_modified: Some(true),
             maybe_core_schema_status: Some(CheckTaskStatus::PASSED),
+            maybe_api_schema_modified: None,
             maybe_operations_response: Some(OperationCheckResponse::try_new(
                 CheckTaskStatus::PASSED,
                 Some(
@@ -1406,6 +1415,7 @@ mod tests {
                 violations: vec![],
             }),
             maybe_downstream_response: None,
+            task_summaries: Vec::new(),
         };
 
         let actual_text = RoverOutput::CheckWorkflowResponse(mock_check_response)
@@ -1440,6 +1450,7 @@ View custom check details at: https://studio.apollographql.com/graph/my-graph/va
                 .to_string(),
             maybe_core_schema_modified: None,
             maybe_core_schema_status: None,
+            maybe_api_schema_modified: None,
             maybe_operations_response: Some(OperationCheckResponse::try_new(
                 CheckTaskStatus::PASSED,
                 None,
@@ -1450,6 +1461,7 @@ View custom check details at: https://studio.apollographql.com/graph/my-graph/va
             maybe_proposals_response: None,
             maybe_custom_response: None,
             maybe_downstream_response: None,
+            task_summaries: Vec::new(),
         };
 
         let actual_text = RoverOutput::CheckWorkflowResponse(check_response)
@@ -1471,6 +1483,7 @@ View custom check details at: https://studio.apollographql.com/graph/my-graph/va
                 .to_string(),
             maybe_core_schema_modified: None,
             maybe_core_schema_status: None,
+            maybe_api_schema_modified: None,
             maybe_operations_response: Some(OperationCheckResponse::try_new(
                 CheckTaskStatus::PASSED,
                 None,
@@ -1487,6 +1500,7 @@ View custom check details at: https://studio.apollographql.com/graph/my-graph/va
             maybe_proposals_response: None,
             maybe_custom_response: None,
             maybe_downstream_response: None,
+            task_summaries: Vec::new(),
         };
 
         let actual_text = RoverOutput::CheckWorkflowResponse(check_response)
@@ -1507,11 +1521,13 @@ View custom check details at: https://studio.apollographql.com/graph/my-graph/va
             default_target_url: String::new(),
             maybe_core_schema_modified: Some(false),
             maybe_core_schema_status: Some(CheckTaskStatus::BLOCKED),
+            maybe_api_schema_modified: None,
             maybe_operations_response: None,
             maybe_lint_response: None,
             maybe_proposals_response: None,
             maybe_custom_response: None,
             maybe_downstream_response: None,
+            task_summaries: Vec::new(),
         };
 
         let actual_text = RoverOutput::CheckWorkflowResponse(check_response)
@@ -1534,6 +1550,7 @@ View custom check details at: https://studio.apollographql.com/graph/my-graph/va
                 "https://studio.apollographql.com/graph/my-graph/variant/current/operationsCheck/1".to_string(),
             maybe_core_schema_modified: Some(false),
             maybe_core_schema_status: Some(CheckTaskStatus::PASSED),
+            maybe_api_schema_modified: None,
             maybe_operations_response: Some(OperationCheckResponse::try_new(
                 CheckTaskStatus::FAILED,
                 Some("https://studio.apollographql.com/graph/my-graph/variant/current/operationsCheck/1".to_string()),
@@ -1589,6 +1606,8 @@ View custom check details at: https://studio.apollographql.com/graph/my-graph/va
                     status: "OPEN".to_string(),
                     display_name: "Mock Proposal".to_string(),
                 }],
+                has_exceeded_max_diffs: Some(false),
+                overridden: false,
             }),
             maybe_custom_response: Some(CustomCheckResponse {
                 task_status: CheckTaskStatus::FAILED,
@@ -1603,6 +1622,7 @@ View custom check details at: https://studio.apollographql.com/graph/my-graph/va
                 ],
             }),
             maybe_downstream_response: None,
+            task_summaries: Vec::new(),
         };
 
         let actual_json =
@@ -1612,10 +1632,11 @@ View custom check details at: https://studio.apollographql.com/graph/my-graph/va
             }));
         let expected_json = json!(
         {
-            "json_version": "2",
+            "json_version": "3",
             "data": {
                 "success": false,
                 "core_schema_modified": false,
+                "task_statuses": [],
                 "tasks": {
                     "custom": {
                         "target_url": "https://studio.apollographql.com/graph/my-graph/variant/current/custom/1",
@@ -1674,6 +1695,8 @@ View custom check details at: https://studio.apollographql.com/graph/my-graph/va
                         "warnings_count": 1
                     },
                     "proposals": {
+                        "has_exceeded_max_diffs": false,
+                        "overridden": false,
                         "proposal_coverage": "PARTIAL",
                         "related_proposals": [
                             {
@@ -1712,6 +1735,10 @@ View custom check details at: https://studio.apollographql.com/graph/my-graph/va
                 },
             },
             total_type_count: 50,
+            launch_url: None,
+            launch_status: None,
+            launch_superseded: false,
+            downstream_launches: Vec::new(),
         };
         let actual_json = JsonOutput::from(&RoverOutput::GraphPublishResponse {
             graph_ref: GraphRef::new("graph", Some("variant")).unwrap(),
@@ -1733,6 +1760,10 @@ View custom check details at: https://studio.apollographql.com/graph/my-graph/va
                     "edits": 7
                 },
                 "total_type_count": 50,
+                "launch_url": null,
+                "launch_status": null,
+                "launch_superseded": false,
+                "downstream_launches": [],
                 "success": true
             },
             "error": null
@@ -1752,6 +1783,9 @@ View custom check details at: https://studio.apollographql.com/graph/my-graph/va
             launch_cli_copy: Some(
                 "You can monitor this launch in Apollo Studio: test.com/launchurl".to_string(),
             ),
+            launch_status: None,
+            launch_superseded: false,
+            downstream_launches: Vec::new(),
         };
         let actual_json = JsonOutput::from(&RoverOutput::SubgraphPublishResponse {
             graph_ref: GraphRef::new("graph", Some("variant")).unwrap(),
@@ -1769,6 +1803,64 @@ View custom check details at: https://studio.apollographql.com/graph/my-graph/va
                 "success": true,
                 "launch_url": "test.com/launchurl",
                 "launch_cli_copy": "You can monitor this launch in Apollo Studio: test.com/launchurl",
+                "launch_status": null,
+                "launch_superseded": false,
+                "downstream_launches": [],
+            },
+            "error": null
+        });
+        assert_json_eq!(expected_json, actual_json);
+    }
+
+    #[test]
+    fn subgraph_publish_success_with_downstream_launches_response_json() {
+        let mock_publish_response = SubgraphPublishResponse {
+            api_schema_hash: Some("123456".to_string()),
+            build_errors: BuildErrors::new(),
+            supergraph_was_updated: true,
+            subgraph_was_created: true,
+            subgraph_was_updated: true,
+            launch_url: Some("test.com/launchurl".to_string()),
+            launch_cli_copy: Some(
+                "You can monitor this launch in Apollo Studio: test.com/launchurl".to_string(),
+            ),
+            launch_status: Some(LaunchStatus::COMPLETED),
+            launch_superseded: false,
+            downstream_launches: vec![DownstreamLaunch {
+                graph_id: "graph".to_string(),
+                variant_name: "mobile".to_string(),
+                status: LaunchStatus::COMPLETED,
+                superseded: false,
+                url: "test.com/launches/mobile".to_string(),
+            }],
+        };
+        let actual_json = JsonOutput::from(&RoverOutput::SubgraphPublishResponse {
+            graph_ref: GraphRef::new("graph", Some("variant")).unwrap(),
+            subgraph: "subgraph".to_string(),
+            publish_response: mock_publish_response,
+        });
+        let expected_json = json!(
+        {
+            "json_version": "1",
+            "data": {
+                "api_schema_hash": "123456",
+                "supergraph_was_updated": true,
+                "subgraph_was_created": true,
+                "subgraph_was_updated": true,
+                "success": true,
+                "launch_url": "test.com/launchurl",
+                "launch_cli_copy": "You can monitor this launch in Apollo Studio: test.com/launchurl",
+                "launch_status": "COMPLETED",
+                "launch_superseded": false,
+                "downstream_launches": [
+                    {
+                        "graph_id": "graph",
+                        "variant_name": "mobile",
+                        "status": "COMPLETED",
+                        "superseded": false,
+                        "url": "test.com/launches/mobile"
+                    }
+                ],
             },
             "error": null
         });
@@ -1800,6 +1892,9 @@ View custom check details at: https://studio.apollographql.com/graph/my-graph/va
             subgraph_was_updated: true,
             launch_url: None,
             launch_cli_copy: None,
+            launch_status: None,
+            launch_superseded: false,
+            downstream_launches: Vec::new(),
         };
         let actual_json = JsonOutput::from(&RoverOutput::SubgraphPublishResponse {
             graph_ref: GraphRef::new("name", Some("current")).unwrap(),
@@ -1817,6 +1912,9 @@ View custom check details at: https://studio.apollographql.com/graph/my-graph/va
                 "success": true,
                 "launch_url": null,
                 "launch_cli_copy": null,
+                "launch_status": null,
+                "launch_superseded": false,
+                "downstream_launches": [],
             },
             "error": {
                 "message": "Encountered 2 build errors while trying to build subgraph 'subgraph' into supergraph 'name@current'.",
@@ -1854,6 +1952,9 @@ View custom check details at: https://studio.apollographql.com/graph/my-graph/va
             subgraph_was_updated: false,
             launch_url: None,
             launch_cli_copy: None,
+            launch_status: None,
+            launch_superseded: false,
+            downstream_launches: Vec::new(),
         };
         let actual_json = JsonOutput::from(&RoverOutput::SubgraphPublishResponse {
             graph_ref: GraphRef::new("graph", Some("variant")).unwrap(),
@@ -1871,6 +1972,9 @@ View custom check details at: https://studio.apollographql.com/graph/my-graph/va
                 "success": true,
                 "launch_url": null,
                 "launch_cli_copy": null,
+                "launch_status": null,
+                "launch_superseded": false,
+                "downstream_launches": [],
             },
             "error": null
         });
@@ -2245,6 +2349,37 @@ View custom check details at: https://studio.apollographql.com/graph/my-graph/va
     }
 
     #[test]
+    fn pq_publish_new_revision_response_text() {
+        let operation_counts = PersistedQueriesOperationCounts {
+            added: 5,
+            identical: 3,
+            removed: 0,
+            unaffected: 2,
+            updated: 2,
+        };
+        let mock_publish_response = PersistedQueriesPublishResponse {
+            revision: 2,
+            graph_id: "graph_id".to_string(),
+            list_id: "list_id".to_string(),
+            list_name: "my list".to_string(),
+            total_published_operations: 10,
+            unchanged: false,
+            operation_counts,
+        };
+
+        let actual_text = RoverOutput::PersistedQueriesPublishResponse(mock_publish_response)
+            .get_stdout()
+            .expect("Expected response to be Ok")
+            .expect("Expected response to exist");
+        let actual_text = strip_ansi_codes(&actual_text);
+
+        assert_eq!(
+            actual_text,
+            "Successfully added 5 operations and updated 2 operations, creating revision 2 of my list, which contains 12 operations."
+        );
+    }
+
+    #[test]
     fn test_license_response_json() {
         let license_response = RoverOutput::LicenseResponse {
             graph_id: "graph".to_string(),
@@ -2263,5 +2398,125 @@ View custom check details at: https://studio.apollographql.com/graph/my-graph/va
         });
 
         assert_json_eq!(actual_json, expected_json);
+    }
+
+    /// Minimal `CliOutput` impls for the delegation tests below: one that names
+    /// itself and one that does not, since the difference decides whether a
+    /// heading is printed at all.
+    #[derive(Debug)]
+    struct NamedOutput;
+
+    impl CliOutput for NamedOutput {
+        fn text(&self) -> String {
+            String::from("named")
+        }
+
+        fn json(&self) -> Result<serde_json::Value, serde_json::Error> {
+            Ok(json!({ "named": true }))
+        }
+
+        fn descriptor(&self) -> Option<&str> {
+            Some("Supergraph Schema")
+        }
+
+        fn stderr(&self) -> Option<String> {
+            Some(String::from("HINT: something worth saying"))
+        }
+    }
+
+    #[derive(Debug)]
+    struct AnonymousOutput;
+
+    impl CliOutput for AnonymousOutput {
+        fn text(&self) -> String {
+            String::from("anonymous")
+        }
+
+        fn json(&self) -> Result<serde_json::Value, serde_json::Error> {
+            Ok(json!({ "anonymous": true }))
+        }
+    }
+
+    #[test]
+    fn cli_output_descriptor_reaches_rover_output() {
+        let output = RoverOutput::CliOutput(Box::new(NamedOutput));
+
+        assert_that!(output.descriptor()).is_equal_to(Some("Supergraph Schema"));
+    }
+
+    #[test]
+    fn cli_output_descriptor_defaults_to_none() {
+        let output = RoverOutput::CliOutput(Box::new(AnonymousOutput));
+
+        assert_that!(output.descriptor()).is_equal_to(None);
+    }
+
+    /// The stderr commentary must not end up in the stdout payload — that is
+    /// the whole reason it is a separate method rather than part of `text()`.
+    #[test]
+    fn cli_output_stderr_stays_out_of_stdout() {
+        let output = RoverOutput::CliOutput(Box::new(NamedOutput));
+
+        assert_that!(output.get_stdout().unwrap()).is_equal_to(Some(String::from("named")));
+    }
+
+    /// `EmptySuccess` prints nothing at all, and a command moving onto the
+    /// trait with no payload has to keep doing that rather than emit a blank
+    /// line.
+    #[test]
+    fn cli_output_with_empty_text_prints_nothing() {
+        #[derive(Debug)]
+        struct SilentOutput;
+
+        impl CliOutput for SilentOutput {
+            fn text(&self) -> String {
+                String::new()
+            }
+
+            fn json(&self) -> Result<serde_json::Value, serde_json::Error> {
+                Ok(Value::Null)
+            }
+        }
+
+        let output = RoverOutput::CliOutput(Box::new(SilentOutput));
+
+        assert_that!(output.get_stdout().unwrap()).is_equal_to(None);
+        assert_that!(JsonOutput::from(&output).to_string())
+            .is_equal_to(JsonOutput::from(&RoverOutput::EmptySuccess).to_string());
+    }
+
+    /// The other half of that default: a command whose payload is legitimately
+    /// empty opts in, and keeps reaching the printer. `--output <file>` creates
+    /// an empty file for `Some("")` and no file at all for `None`, so the two
+    /// cannot share an answer.
+    #[test]
+    fn cli_output_can_keep_an_empty_payload() {
+        #[derive(Debug)]
+        struct InheritedStdoutOutput;
+
+        impl CliOutput for InheritedStdoutOutput {
+            fn text(&self) -> String {
+                String::new()
+            }
+
+            fn json(&self) -> Result<serde_json::Value, serde_json::Error> {
+                Ok(json!({ "output": "" }))
+            }
+
+            fn prints_empty_output(&self) -> bool {
+                true
+            }
+        }
+
+        let output = RoverOutput::CliOutput(Box::new(InheritedStdoutOutput));
+
+        assert_that!(output.get_stdout().unwrap()).is_equal_to(Some(String::new()));
+    }
+
+    #[test]
+    fn cli_output_without_stderr_still_prints_its_text() {
+        let output = RoverOutput::CliOutput(Box::new(AnonymousOutput));
+
+        assert_that!(output.get_stdout().unwrap()).is_equal_to(Some(String::from("anonymous")));
     }
 }

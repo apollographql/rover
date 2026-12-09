@@ -9,15 +9,16 @@ use rover_auth::oauth2::{
     AccessToken,
     status::{Whoami as OauthWhoami, WhoamiError, WhoamiRequest},
 };
-use rover_http::{ReqwestService, retry::RetryPolicy, timeout::TimeoutLayer};
-use serde::Serialize;
-use tower::{ServiceBuilder, retry::RetryLayer};
+use rover_http::{ReqwestService, retry::retry_with_attempt_timeout};
+use tower::ServiceBuilder;
 
-use self::output::AuthWhoAmIOutput;
+use self::output::{AuthWhoAmILegacyOutput, AuthWhoAmIOutput, GrantTypeReport};
 use super::OauthConfig;
 use crate::{
-    RoverError, RoverOutput, RoverResult, command::config::whoami::LegacyWhoami,
-    options::ProfileOpt, utils::client::StudioClientConfig,
+    RoverError, RoverOutput, RoverResult,
+    command::config::whoami::LegacyWhoami,
+    options::{ProfileOpt, SettingName},
+    utils::client::StudioClientConfig,
 };
 
 /// Bounds a single whoami HTTP attempt. Kept short and independent of
@@ -26,7 +27,7 @@ use crate::{
 /// the entire retry budget, leaving no room for an actual retry.
 const WHOAMI_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
 
-#[derive(Debug, Serialize, Parser)]
+#[derive(Debug, Parser)]
 /// Display the identity of the currently authenticated profile
 ///
 /// For a profile logged in via `rover auth login`, this queries the OAuth
@@ -34,9 +35,6 @@ const WHOAMI_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
 /// (via `rover config auth` or the `APOLLO_KEY` env var), this falls back to
 /// the same Apollo Studio lookup `rover config whoami` uses.
 pub struct WhoAmI {
-    #[clap(flatten)]
-    profile: ProfileOpt,
-
     /// Unmask the credential that will be sent to authenticate this request
     ///
     /// You should think very carefully before using this flag.
@@ -47,13 +45,19 @@ pub struct WhoAmI {
 }
 
 impl WhoAmI {
+    /// The OAuth settings this invocation actually sends a request to.
+    pub(super) fn oauth_settings_used(&self) -> Vec<SettingName> {
+        vec![SettingName::OauthWhoamiUrl]
+    }
+
     pub async fn run(
         &self,
         client_config: StudioClientConfig,
         oauth_config: OauthConfig,
+        profile: &ProfileOpt,
     ) -> RoverResult<RoverOutput> {
         let credential =
-            Profile::get_credential(&self.profile.profile_name, &client_config.config)?;
+            Profile::new(&profile.profile_name, &client_config.config).get_credential()?;
 
         match &credential.origin {
             CredentialOrigin::OauthAuthorizationPkce(profile_name) => {
@@ -63,12 +67,29 @@ impl WhoAmI {
             CredentialOrigin::EnvVar
             | CredentialOrigin::ConfigFile(_)
             | CredentialOrigin::OauthClientCredentials => {
-                LegacyWhoami {
-                    profile: self.profile.clone(),
+                let identity = LegacyWhoami {
+                    profile: profile.clone(),
                     insecure_unmask_key: self.insecure_unmask_key,
                 }
-                .run(&client_config, &rover_print::print::stderr::default())
-                .await
+                .identity(&client_config, &rover_print::print::stderr::default())
+                .await?;
+
+                // A client-credentials exchange never persists a profile credential (see
+                // `CredentialOrigin::OauthClientCredentials`'s own doc comment), so it's the
+                // only legacy origin with a grant at all.
+                let grant_type =
+                    matches!(credential.origin, CredentialOrigin::OauthClientCredentials)
+                        .then_some(GrantTypeReport::ClientCredentials);
+
+                Ok(RoverOutput::CliOutput(Box::new(AuthWhoAmILegacyOutput {
+                    api_key: identity.api_key,
+                    graph_id: identity.graph_id,
+                    graph_title: identity.graph_title,
+                    key_type: identity.key_type,
+                    origin: identity.origin,
+                    user_id: identity.user_id,
+                    grant_type,
+                })))
             }
         }
     }
@@ -91,10 +112,10 @@ impl WhoAmI {
         // this REST call didn't have either before, so a hung connection or a
         // flaky IdP could leave `rover auth whoami` stuck indefinitely.
         let http_service = ServiceBuilder::new()
-            .layer(RetryLayer::new(RetryPolicy::new(
+            .layer(retry_with_attempt_timeout(
                 client_config.retry_period(),
-            )))
-            .layer(TimeoutLayer::new(WHOAMI_ATTEMPT_TIMEOUT))
+                WHOAMI_ATTEMPT_TIMEOUT,
+            ))
             .service(raw_service);
 
         let response = OauthWhoami::fetch(
@@ -107,12 +128,17 @@ impl WhoAmI {
         .await
         .map_err(map_whoami_error)?;
 
+        let grant_type = Profile::new(profile_name, &client_config.config)
+            .oauth_grant_type()?
+            .map_or(GrantTypeReport::Unknown, GrantTypeReport::from);
+
         Ok(RoverOutput::CliOutput(Box::new(AuthWhoAmIOutput {
             email: response.email,
             name: response.name,
             user_id: response.sub,
             origin: oauth_origin(profile_name),
             access_token: get_maybe_masked_access_token(credential, self.insecure_unmask_key),
+            grant_type: Some(grant_type),
         })))
     }
 }

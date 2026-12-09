@@ -9,7 +9,6 @@ use rover_client::operations::persisted_queries::{
     resolve::{self, ResolvePersistedQueryListInput},
 };
 use rover_std::Style;
-use serde::Serialize;
 
 use crate::{
     RoverOutput, RoverResult,
@@ -17,23 +16,20 @@ use crate::{
     utils::{client::StudioClientConfig, parsers::FileDescriptorType},
 };
 
-#[derive(Debug, Serialize, Parser)]
+#[derive(Debug, Parser)]
 pub struct Publish {
     #[clap(flatten)]
     graph: OptionalGraphRefOpt,
 
     /// The Graph ID to publish operations to.
-    #[serde(skip_serializing)]
     #[arg(long, conflicts_with = "graph_ref")]
     graph_id: Option<String>,
 
     /// The list ID to publish operations to.
-    #[serde(skip_serializing)]
     #[arg(long, conflicts_with = "graph_ref")]
     list_id: Option<String>,
 
     /// The path to the manifest containing operations to publish.
-    #[serde(skip_serializing)]
     #[arg(long)]
     manifest: FileDescriptorType,
 
@@ -45,14 +41,15 @@ pub struct Publish {
     /// the manifest file.
     #[arg(long)]
     for_client_name: Option<String>,
-
-    #[clap(flatten)]
-    profile: ProfileOpt,
 }
 
 impl Publish {
-    pub async fn run(&self, client_config: StudioClientConfig) -> RoverResult<RoverOutput> {
-        let client = client_config.get_authenticated_client(&self.profile)?;
+    pub async fn run(
+        &self,
+        client_config: StudioClientConfig,
+        profile: &ProfileOpt,
+    ) -> RoverResult<RoverOutput> {
+        let client = client_config.get_authenticated_client(profile)?;
 
         let raw_manifest = self
             .manifest
@@ -107,7 +104,7 @@ impl Publish {
             "Publishing operations to list {} for {} using credentials from the {} profile.",
             Style::Link.paint(list_name),
             Style::Link.paint(&graph_id),
-            Style::Command.paint(&self.profile.profile_name)
+            Style::Command.paint(&profile.profile_name)
         );
 
         let result = publish::run(

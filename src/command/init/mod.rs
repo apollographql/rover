@@ -9,7 +9,7 @@ mod helpers;
 #[cfg(feature = "composition-js")]
 mod mcp;
 #[cfg(feature = "composition-js")]
-mod operations;
+pub(crate) mod operations;
 #[cfg(feature = "composition-js")]
 pub mod options;
 #[cfg(feature = "composition-js")]
@@ -26,10 +26,13 @@ use std::path::PathBuf;
 
 use clap::Parser;
 #[cfg(feature = "composition-js")]
+use futures::future::OptionFuture;
+#[cfg(feature = "composition-js")]
+use houston::{ApiKey, ApiKeyActor};
+#[cfg(feature = "composition-js")]
 use rover_client::RoverClientError;
 #[cfg(feature = "composition-js")]
 use rover_std::hyperlink;
-use serde::Serialize;
 
 #[cfg(feature = "composition-js")]
 use crate::RoverError;
@@ -46,9 +49,7 @@ use crate::command::init::options::{
 use crate::command::init::transitions::DEFAULT_VARIANT;
 #[cfg(feature = "composition-js")]
 use crate::error::RoverErrorSuggestion;
-#[cfg(feature = "composition-js")]
-use crate::options::ProfileOpt;
-use crate::{RoverOutput, RoverResult, utils::client::StudioClientConfig};
+use crate::{RoverOutput, RoverResult, options::ProfileOpt, utils::client::StudioClientConfig};
 
 #[cfg(feature = "composition-js")]
 #[derive(Clone, Debug)]
@@ -134,7 +135,60 @@ pub use template_fetcher::InitTemplateFetcher;
 #[cfg(feature = "composition-js")]
 use transitions::{CreateProjectResult, RestartReason};
 
-#[derive(Debug, Parser, Clone, Serialize)]
+/// Asks the user a yes/no question. A trait so tests can answer without a terminal.
+#[cfg(feature = "composition-js")]
+#[cfg_attr(test, mockall::automock)]
+pub(crate) trait ConfirmPrompt {
+    fn confirm(&self, message: &str) -> RoverResult<bool>;
+}
+
+/// Asks on stderr, defaulting to yes. Escape or `q` counts as no.
+#[cfg(feature = "composition-js")]
+pub(crate) struct TerminalPrompt;
+
+#[cfg(feature = "composition-js")]
+impl ConfirmPrompt for TerminalPrompt {
+    fn confirm(&self, message: &str) -> RoverResult<bool> {
+        Ok(dialoguer::Confirm::new()
+            .with_prompt(message)
+            .default(true)
+            .interact_on_opt(&dialoguer::console::Term::stderr())?
+            .unwrap_or(false))
+    }
+}
+
+/// Returns the graph API key for the MCP server: `APOLLO_KEY` from the environment
+/// when it holds a graph key, or a new key created for `graph` otherwise.
+#[cfg(feature = "composition-js")]
+async fn resolve_mcp_api_key(
+    client_config: &StudioClientConfig,
+    profile: &ProfileOpt,
+    graph: &GraphVariantOption,
+) -> RoverResult<String> {
+    use rover_std::Style;
+
+    use crate::command::init::operations::create_api_key;
+
+    if let Ok(key) = std::env::var("APOLLO_KEY")
+        && matches!(ApiKey::try_from(key.as_str()), Ok(k) if k.actor() == ApiKeyActor::Graph)
+    {
+        println!(
+            "{}",
+            Style::Success.paint("✓ Using existing APOLLO_KEY from environment")
+        );
+        return Ok(key);
+    }
+    println!("{}", Style::Heading.paint("Creating service API key"));
+    create_api_key(
+        client_config,
+        profile,
+        graph.graph_id.clone(),
+        format!("{}-mcp-server", graph.graph_name),
+    )
+    .await
+}
+
+#[derive(Debug, Parser, Clone)]
 #[clap(about = "Initialize a new graph")]
 pub struct Init {
     #[clap(flatten)]
@@ -161,17 +215,17 @@ pub struct Init {
     #[cfg(feature = "composition-js")]
     graph_id: GraphIdOpt,
 
-    #[clap(flatten)]
-    #[cfg(feature = "composition-js")]
-    profile: ProfileOpt,
-
     #[clap(long, hide(true))]
     path: Option<PathBuf>,
 }
 
 impl Init {
     #[cfg(feature = "composition-js")]
-    pub async fn run(&self, client_config: StudioClientConfig) -> RoverResult<RoverOutput> {
+    pub async fn run(
+        &self,
+        client_config: StudioClientConfig,
+        profile: &ProfileOpt,
+    ) -> RoverResult<RoverOutput> {
         use std::env;
 
         use camino::Utf8PathBuf;
@@ -179,7 +233,7 @@ impl Init {
         use crate::command::init::states::{ProjectTypeSelected, UserAuthenticated};
 
         let welcome = UserAuthenticated::new()
-            .check_authentication(&client_config, &self.profile)
+            .check_authentication(&client_config, profile)
             .await?;
 
         // Branch to MCP flow BEFORE directory validation
@@ -197,7 +251,7 @@ impl Init {
             };
 
             return self
-                .handle_mcp_flow(project_type_selected, &client_config)
+                .handle_mcp_flow(project_type_selected, &client_config, profile)
                 .await;
         }
 
@@ -205,7 +259,7 @@ impl Init {
 
         // Handle new project creation flow
         let use_case_selected = match project_type_selected
-            .select_organization(&self.organization, &self.profile, &client_config)
+            .select_organization(&self.organization, profile, &client_config)
             .await?
             .select_use_case(&self.project_use_case)?
         {
@@ -226,7 +280,7 @@ impl Init {
         };
 
         let project_created = creation_confirmed
-            .create_project(&client_config, &self.profile)
+            .create_project(&client_config, profile)
             .await?;
 
         // Handle project creation result
@@ -264,7 +318,7 @@ impl Init {
                     };
 
                 match creation_confirmed
-                    .create_project(&client_config, &self.profile)
+                    .create_project(&client_config, profile)
                     .await?
                 {
                     CreateProjectResult::Created(project) => {
@@ -277,7 +331,7 @@ impl Init {
                     } => match reason {
                         RestartReason::FullRestart => {
                             let welcome = UserAuthenticated::new()
-                                .check_authentication(&client_config, &self.profile)
+                                .check_authentication(&client_config, profile)
                                 .await?;
                             welcome.select_project_type(&self.path)?;
                             return Ok(RoverOutput::EmptySuccess);
@@ -300,6 +354,7 @@ impl Init {
         &self,
         project_type_selected: crate::command::init::states::ProjectTypeSelected,
         client_config: &StudioClientConfig,
+        profile: &ProfileOpt,
     ) -> RoverResult<RoverOutput> {
         use crate::command::init::states::*;
 
@@ -317,7 +372,7 @@ impl Init {
 
                 // Step 3: Continue with organization selection
                 let mcp_org_selected = mcp_data_source_selected
-                    .select_organization(&self.organization, &self.profile, client_config)
+                    .select_organization(&self.organization, profile, client_config)
                     .await?;
 
                 // Step 4: Template composition based on data source
@@ -343,12 +398,11 @@ impl Init {
 
                 // Step 9: Follow the MCP-specific project creation flow
                 let project_created = mcp_creation_confirmed
-                    .create_project(client_config, &self.profile)
+                    .create_project(client_config, profile)
                     .await?;
 
                 // Handle project creation result
                 if let CreateProjectResult::Created(project) = project_created {
-                    update_template_files_with_real_values(&project)?;
                     return Ok(project.complete().success());
                 }
 
@@ -357,8 +411,9 @@ impl Init {
             }
             MCPSetupType::ExistingGraph => {
                 // Handle existing graph MCP flow directly
-                let client = client_config.get_authenticated_client(&self.profile)?;
-                self.handle_existing_graph_mcp(&client, client_config).await
+                let client = client_config.get_authenticated_client(profile)?;
+                self.handle_existing_graph_mcp(&client, client_config, profile)
+                    .await
             }
         }
     }
@@ -375,6 +430,7 @@ impl Init {
     async fn _deprecated_handle_mcp_augmentation(
         &self,
         client_config: &StudioClientConfig,
+        profile: &ProfileOpt,
     ) -> RoverResult<RoverOutput> {
         use std::env;
 
@@ -413,7 +469,7 @@ impl Init {
         }
 
         // Authenticate first
-        let client = match client_config.get_authenticated_client(&self.profile) {
+        let client = match client_config.get_authenticated_client(profile) {
             Ok(client) => client,
             Err(_) => {
                 return Err(auth_error_to_rover_error(
@@ -427,9 +483,13 @@ impl Init {
 
         match setup_type {
             MCPSetupType::ExistingGraph => {
-                self.handle_existing_graph_mcp(&client, client_config).await
+                self.handle_existing_graph_mcp(&client, client_config, profile)
+                    .await
             }
-            MCPSetupType::NewProject => self.handle_new_project_mcp(&client, client_config).await,
+            MCPSetupType::NewProject => {
+                self.handle_new_project_mcp(&client, client_config, profile)
+                    .await
+            }
         }
     }
 
@@ -490,6 +550,7 @@ impl Init {
     async fn preview_mcp_new_project_files(
         &self,
         _project_name: &str,
+        template: &crate::command::init::template_fetcher::Template,
         template_files: &std::collections::HashMap<camino::Utf8PathBuf, Vec<u8>>,
     ) -> RoverResult<bool> {
         use dialoguer::{Confirm, console::Term};
@@ -505,9 +566,9 @@ impl Init {
 
         println!();
         println!("{}", Style::File.paint("What this template gives you"));
-        println!("- Example GraphQL schema and REST connectors");
-        println!("- Pre-configured MCP server with Docker setup");
-        println!("- Sample tools showing how to make APIs AI-callable");
+        for line in helpers::mcp_template_highlights(template) {
+            println!("- {line}");
+        }
         println!();
 
         let confirmed = Confirm::new()
@@ -518,15 +579,9 @@ impl Init {
         Ok(confirmed.unwrap_or(false))
     }
 
-    /// Preview files to be created before generation with confirm dialog
+    /// Prints the files that are about to be created.
     #[cfg(feature = "composition-js")]
-    async fn preview_mcp_files(
-        &self,
-        _selected_graph: &GraphVariantOption,
-        files: &std::collections::HashMap<camino::Utf8PathBuf, String>,
-    ) -> RoverResult<bool> {
-        use dialoguer::{Confirm, console::Term};
-
+    fn print_mcp_preview(files: &std::collections::HashMap<camino::Utf8PathBuf, String>) {
         use crate::command::init::helpers::print_mcp_file_categories;
 
         println!();
@@ -534,13 +589,6 @@ impl Init {
         let file_paths: Vec<camino::Utf8PathBuf> = files.keys().cloned().collect();
         print_mcp_file_categories(file_paths);
         println!();
-
-        let confirmed = Confirm::new()
-            .with_prompt("Create this template?")
-            .default(true)
-            .interact_on_opt(&Term::stderr())?;
-
-        Ok(confirmed.unwrap_or(false))
     }
 
     /// Prompt user to select a graph variant
@@ -581,6 +629,7 @@ impl Init {
         &self,
         client: &rover_client::blocking::StudioClient,
         client_config: &StudioClientConfig,
+        profile: &ProfileOpt,
     ) -> RoverResult<RoverOutput> {
         use anyhow::anyhow;
         // Query GraphOS for user's organizations and their graphs
@@ -800,116 +849,34 @@ impl Init {
         files.remove(&camino::Utf8PathBuf::from("supergraph.yaml"));
 
         // Add a basic README with graph info
-        let readme_content = format!(
-            r#"# {} MCP Server
-
-This MCP server provides AI-accessible tools for your Apollo graph.
-
-## Graph Information
-- **Graph ID**: {}
-- **Variant**: {}
-- **Organization**: {}
-- **Graph Reference**: {}
-{}
-
-## Quick Start
-
-1. Build the MCP server:
-   ```bash
-   docker build -f mcp.Dockerfile -t {}-mcp .
-   ```
-
-2. Run the MCP server:
-   ```bash
-   docker run --env-file .env -p5050:5050 {}-mcp
-   # Linux users may need: docker run --network=host --env-file .env {}-mcp
-   ```
-
-3. Test with MCP Inspector:
-   ```bash
-   npx @mcp/inspector
-   ```
-
-4. Configure Claude Desktop to use this server.
-
-## View in Apollo Studio
-{}"#,
-            selected_graph.graph_name,
-            selected_graph.graph_id,
-            selected_graph.variant_name,
-            selected_graph.organization_name,
-            graph_ref_str,
-            if !subgraph_info.is_empty() {
-                format!("\n- **{}**", subgraph_info)
-            } else {
-                String::new()
-            },
-            docker_tag,
-            docker_tag,
-            docker_tag,
-            graph_endpoint
+        let readme_content = helpers::existing_graph_mcp_readme(
+            &selected_graph,
+            &graph_ref_str,
+            &subgraph_info,
+            &docker_tag,
+            &graph_endpoint,
         );
         files.insert("README.md".into(), readme_content);
 
-        // Get or create Apollo service key
-        // First check if APOLLO_KEY is already set in environment
-        let apollo_key = if let Ok(key) = std::env::var("APOLLO_KEY") {
-            if key.starts_with("service:") {
-                println!(
-                    "{}",
-                    Style::Success.paint("✓ Using existing APOLLO_KEY from environment")
-                );
-                key
-            } else {
-                // Need to create a new service key for this graph
-                println!("{}", Style::Heading.paint("Creating service API key"));
+        // Get the user's home directory for the MCP server binary path. This runs
+        // before the prompt, so it fails before anything is created.
+        let home_dir = binstall::get_home_dir_path()?;
 
-                // Use the operations module to create API key
-                use crate::command::init::operations::create_api_key;
-                create_api_key(
-                    client_config,
-                    &self.profile,
-                    selected_graph.graph_id.clone(),
-                    format!("{}-mcp-server", selected_graph.graph_name),
-                )
-                .await?
-            }
-        } else {
-            // Create new service key
-            println!("{}", Style::Heading.paint("Creating service API key"));
+        // Preview files, then get or create the API key only if the user confirms
+        Self::print_mcp_preview(&files);
 
-            use crate::command::init::operations::create_api_key;
-            create_api_key(
-                client_config,
-                &self.profile,
-                selected_graph.graph_id.clone(),
-                format!("{}-mcp-server", selected_graph.graph_name),
-            )
-            .await?
-        };
+        let key = OptionFuture::from(
+            TerminalPrompt
+                .confirm("Create this template?")?
+                .then(|| resolve_mcp_api_key(client_config, profile, &selected_graph)),
+        )
+        .await
+        .transpose()?;
 
-        // Preview files and get user confirmation before creating them
-        let confirmed = self.preview_mcp_files(&selected_graph, &files).await?;
-        if !confirmed {
+        let Some(apollo_key) = key else {
             println!("Setup cancelled.");
             return Ok(RoverOutput::EmptySuccess);
-        }
-
-        // Get the user's home directory for MCP server binary path
-        let home_dir = if cfg!(windows) {
-            std::env::var("USERPROFILE")
-                .or_else(|_| {
-                    std::env::var("HOMEDRIVE").and_then(|drive| {
-                        std::env::var("HOMEPATH").map(|path| format!("{}{}", drive, path))
-                    })
-                })
-                .map_err(|_| anyhow!("Could not determine home directory on Windows"))
-        } else {
-            std::env::var("HOME").map_err(|_| {
-                anyhow!("Could not determine home directory from HOME environment variable")
-            })
-        }?;
-        let home_dir = camino::Utf8PathBuf::from(home_dir);
+        };
 
         // Generate the MCP server binary path
         let mcp_server_binary = home_dir.join(".rover/bin/apollo-mcp-server-v0.8.0");
@@ -921,85 +888,51 @@ This MCP server provides AI-accessible tools for your Apollo graph.
         let tools_absolute_path = current_dir.join("tools");
         let tools_path_str = tools_absolute_path.as_str().replace("/./", "/");
 
-        // Write files to current directory with template replacement
-        for (file_path, content) in &files {
-            let final_file_path = camino::Utf8PathBuf::from(file_path);
+        let hydration_ctx = helpers::ExistingGraphMCPContext {
+            project_name: &project_name,
+            graph_ref: &graph_ref_str,
+            graph_id: &selected_graph.graph_id,
+            graph_name: &selected_graph.graph_name,
+            variant_name: &selected_graph.variant_name,
+            organization_name: &selected_graph.organization_name,
+            api_key: &apollo_key,
+            graph_studio_url: &graph_endpoint,
+            mcp_server_binary: mcp_server_binary.as_str(),
+            mcp_config_path: mcp_config_path.as_str(),
+            tools_path: &tools_path_str,
+        };
 
-            let target_path = current_dir.join(&final_file_path);
+        // Write files to current directory with template replacement
+        let template_writes_env = files
+            .keys()
+            .any(|path| path == ".env.template" || path == ".env");
+        for (file_path, content) in &files {
+            let (output_path, processed_content) =
+                helpers::hydrate_existing_graph_file(file_path, content, &hydration_ctx);
+
+            let target_path = current_dir.join(&output_path);
             if let Some(parent) = target_path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
 
-            // Replace template placeholders with selected graph information
-            // Use ${} format for YAML files (avoids linting issues)
-            // Use {{}} format for other templates and conditionals
-            let mut processed_content = content
-                // ${} format - primarily for YAML files
-                .replace("${PROJECT_NAME}", &project_name)
-                .replace("${GRAPH_REF}", &graph_ref_str)
-                .replace("${GRAPH_ID}", &selected_graph.graph_id)
-                .replace("${GRAPH_NAME}", &selected_graph.graph_name)
-                .replace("${VARIANT_NAME}", &selected_graph.variant_name)
-                .replace("${ORGANIZATION_NAME}", &selected_graph.organization_name)
-                .replace("${APOLLO_API_KEY}", &apollo_key)
-                .replace("${APOLLO_KEY}", &apollo_key)
-                .replace("${APOLLO_GRAPH_REF}", &graph_ref_str)
-                .replace("${GRAPHQL_ENDPOINT}", "http://localhost:4000")
-                .replace("${STAGING_GRAPHQL_ENDPOINT}", "http://localhost:4000") // For staging YAML
-                .replace("${GRAPH_STUDIO_URL}", &graph_endpoint)
-                .replace("${PROJECT_VERSION}", "1.0.0")
-                .replace(
-                    "${PROJECT_REPOSITORY_URL}",
-                    &format!("https://github.com/user/{}", project_name),
-                )
-                // {{}} format - for non-YAML templates and backwards compatibility
-                .replace("{{PROJECT_NAME}}", &project_name)
-                .replace("{{GRAPH_REF}}", &graph_ref_str)
-                .replace("{{GRAPH_ID}}", &selected_graph.graph_id)
-                .replace("{{GRAPH_NAME}}", &selected_graph.graph_name)
-                .replace("{{VARIANT_NAME}}", &selected_graph.variant_name)
-                .replace("{{ORGANIZATION_NAME}}", &selected_graph.organization_name)
-                .replace("{{APOLLO_API_KEY}}", &apollo_key)
-                .replace("{{APOLLO_KEY}}", &apollo_key)
-                .replace("{{APOLLO_GRAPH_REF}}", &graph_ref_str)
-                .replace("{{MCP_SERVER_BINARY}}", mcp_server_binary.as_str())
-                .replace("{{MCP_CONFIG_PATH}}", mcp_config_path.as_str())
-                .replace("{{GRAPHQL_ENDPOINT}}", "http://localhost:4000")
-                .replace("{{GRAPH_STUDIO_URL}}", &graph_endpoint)
-                .replace("{{PROJECT_VERSION}}", "1.0.0")
-                .replace(
-                    "{{PROJECT_REPOSITORY_URL}}",
-                    &format!("https://github.com/user/{}", project_name),
-                )
-                // Other replacements
-                .replace("- /tools", &format!("- {}", tools_path_str))
-                .replace(
-                    "endpoint: http://host.docker.internal:4000",
-                    "endpoint: http://localhost:4000",
-                );
+            helpers::write_project_file(&target_path, processed_content)?;
+        }
 
-            // Handle the specific case where .env.template needs dynamic values populated
-            if file_path == ".env.template" {
-                // Only replace the specific placeholders mentioned by user, leave others untouched
-                processed_content = processed_content
-                    .replace("\"{{PROJECT_NAME}}\"", &format!("\"{}\"", project_name))
-                    .replace(
-                        "\"{{GRAPHQL_ENDPOINT}}\"",
-                        "\"http://host.docker.internal:4000/graphql\"",
-                    )
-                    .replace("\"{{APOLLO_KEY}}\"", &format!("\"{}\"", apollo_key))
-                    .replace(
-                        "\"{{APOLLO_GRAPH_REF}}\"",
-                        &format!("\"{}\"", graph_ref_str),
-                    );
-
-                // Write processed template as .env file instead of .env.template
-                let env_path = current_dir.join(".env");
-                std::fs::write(&env_path, processed_content)?;
-                continue; // Skip writing .env.template
+        // The summary below shows the API key masked and points to `.env`, so
+        // `.env` must exist even when the template doesn't ship `.env.template`.
+        if !template_writes_env {
+            // Append rather than overwrite, so an existing `.env` keeps its variables.
+            let env_path = current_dir.join(".env");
+            let mut env_contents = match std::fs::read_to_string(&env_path) {
+                Ok(existing) => existing,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(err) => return Err(err.into()),
+            };
+            if !env_contents.is_empty() && !env_contents.ends_with('\n') {
+                env_contents.push('\n');
             }
-
-            std::fs::write(&target_path, processed_content)?;
+            env_contents.push_str(&helpers::env_file_contents(&apollo_key, &graph_ref_str));
+            helpers::write_owner_only_file(&env_path, env_contents.as_bytes())?;
         }
 
         println!();
@@ -1018,18 +951,17 @@ This MCP server provides AI-accessible tools for your Apollo graph.
             println!("{}", tool);
         }
 
-        println!("\n{}", Style::Heading.paint("Selected Graph:"));
         println!(
-            "  • Graph: {} ({})",
-            selected_graph.graph_name, selected_graph.variant_name
+            "{}",
+            helpers::existing_graph_mcp_summary(
+                &selected_graph.graph_name,
+                &selected_graph.variant_name,
+                &selected_graph.organization_name,
+                &graph_ref_str,
+                !supergraph_sdl.is_empty(),
+                &apollo_key,
+            )
         );
-        println!("  • Organization: {}", selected_graph.organization_name);
-        println!("  • Graph Reference: {}", graph_ref_str);
-        if !supergraph_sdl.is_empty() {
-            println!("  • Supergraph schema: Downloaded");
-        }
-        println!("  • Service API key: {}", apollo_key);
-        println!("  • ✓ Credentials saved to .env file");
 
         println!("\n{}", Style::Heading.paint("Next steps:"));
         println!("   1. Start the MCP server:");
@@ -1046,11 +978,7 @@ This MCP server provides AI-accessible tools for your Apollo graph.
             ))
         );
         println!();
-        println!(
-            "      → API: {} | MCP: {}",
-            Style::Link.paint("http://localhost:4000"),
-            Style::Link.paint("http://localhost:5050")
-        );
+        println!("      {}", helpers::mcp_local_urls_line());
         println!();
         println!("   2. For containerized deployment:");
         println!(
@@ -1062,10 +990,7 @@ This MCP server provides AI-accessible tools for your Apollo graph.
         );
         println!(
             "      {}",
-            Style::Command.paint(format!(
-                "docker run --env-file .env -p5050:5050 {}-mcp",
-                docker_tag
-            ))
+            Style::Command.paint(helpers::mcp_docker_run_hint(&docker_tag))
         );
 
         Ok(RoverOutput::EmptySuccess)
@@ -1174,9 +1099,9 @@ This MCP server provides AI-accessible tools for your Apollo graph.
             completed_project.graph_ref
         );
         println!(
-            "   • {}: {} (This is your graph's API key)", // gitleaks:allow
+            "   • {}: {}",
             Style::Command.paint("APOLLO_KEY"),
-            completed_project.api_key
+            helpers::api_key_saved_line(&completed_project.api_key)
         );
         println!();
 
@@ -1215,11 +1140,7 @@ This MCP server provides AI-accessible tools for your Apollo graph.
             )
         );
         println!();
-        println!(
-            "   → API: {} | MCP: {}",
-            Style::Link.paint("http://localhost:4000"),
-            Style::Link.paint("http://localhost:5050")
-        );
+        println!("   {}", helpers::mcp_local_urls_line());
 
         println!();
         println!("3. Try it out in Claude:");
@@ -1250,6 +1171,7 @@ This MCP server provides AI-accessible tools for your Apollo graph.
         &self,
         _client: &rover_client::blocking::StudioClient,
         client_config: &StudioClientConfig,
+        profile: &ProfileOpt,
     ) -> RoverResult<RoverOutput> {
         use anyhow::anyhow;
         use rover_studio::types::GraphRef;
@@ -1265,7 +1187,7 @@ This MCP server provides AI-accessible tools for your Apollo graph.
 
         // Authenticate
         let _welcome = UserAuthenticated::new()
-            .check_authentication(client_config, &self.profile)
+            .check_authentication(client_config, profile)
             .await?;
 
         // Skip project type selection since we know this is a new project
@@ -1280,7 +1202,7 @@ This MCP server provides AI-accessible tools for your Apollo graph.
 
         // Go through organization selection
         let organization_selected = project_type_selected
-            .select_organization(&self.organization, &self.profile, client_config)
+            .select_organization(&self.organization, profile, client_config)
             .await?;
 
         // Create use case selected state based on data source type
@@ -1501,14 +1423,6 @@ This MCP server provides AI-accessible tools for your Apollo graph.
                     &format!("-t {}-mcp", docker_tag),
                 )
                 .replace(
-                    &format!("p5050:5050 {}", project_name),
-                    &format!("p5050:5050 {}", docker_tag),
-                )
-                .replace(
-                    &format!("p5050:5050 {}-mcp", project_name),
-                    &format!("p5050:5050 {}-mcp", docker_tag),
-                )
-                .replace(
                     &format!("--env-file .env {}", project_name),
                     &format!("--env-file .env {}", docker_tag),
                 )
@@ -1542,6 +1456,7 @@ This MCP server provides AI-accessible tools for your Apollo graph.
         let mcp_confirmed = self
             .preview_mcp_new_project_files(
                 &creation_confirmed.config.project_name.to_string(),
+                &creation_confirmed.selected_template.template,
                 &creation_confirmed.selected_template.files,
             )
             .await?;
@@ -1552,7 +1467,7 @@ This MCP server provides AI-accessible tools for your Apollo graph.
         }
 
         let project_created = creation_confirmed
-            .create_project(client_config, &self.profile)
+            .create_project(client_config, profile)
             .await?;
 
         // Handle the project creation result
@@ -1581,7 +1496,7 @@ This MCP server provides AI-accessible tools for your Apollo graph.
             completed_project.api_key, completed_project.graph_ref
         );
         let env_path = output_path.join(".env");
-        std::fs::write(&env_path, env_content)?;
+        helpers::write_owner_only_file(&env_path, env_content.as_bytes())?;
 
         // Generate Claude Desktop config with real API key and graph ref
         use crate::command::init::mcp::mcp_operations::MCPOperations;
@@ -1601,7 +1516,11 @@ This MCP server provides AI-accessible tools for your Apollo graph.
     }
 
     #[cfg(not(feature = "composition-js"))]
-    pub async fn run(&self, _client_config: StudioClientConfig) -> RoverResult<RoverOutput> {
+    pub async fn run(
+        &self,
+        _client_config: StudioClientConfig,
+        _profile: &ProfileOpt,
+    ) -> RoverResult<RoverOutput> {
         use anyhow::anyhow;
         use rover_std::hyperlink;
 

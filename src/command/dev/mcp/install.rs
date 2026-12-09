@@ -1,6 +1,5 @@
 use async_trait::async_trait;
-use camino::{Utf8Path, Utf8PathBuf};
-use semver::Version;
+use camino::Utf8PathBuf;
 
 use super::binary::McpServerBinary;
 use crate::{
@@ -9,6 +8,7 @@ use crate::{
         install::{McpServerVersion, Plugin},
     },
     options::LicenseAccepter,
+    plugin::error::{PluginFailure, RequestOrigin},
     utils::{client::StudioClientConfig, effect::install::InstallBinary},
 };
 
@@ -20,18 +20,15 @@ pub enum InstallMcpServerError {
         /// The error while attempting to find the dependency
         err: String,
     },
-    #[error("Missing filename for path: {path}")]
-    MissingFilename { path: Utf8PathBuf },
-    #[error("Invalid semver version: \"{input}\"")]
-    Semver {
-        input: String,
-        source: semver::Error,
-    },
+    /// The plugin couldn't be obtained, for a reason with its own error code.
+    #[error("Couldn't obtain the `apollo-mcp-server` plugin")]
+    Plugin(#[source] Box<PluginFailure>),
 }
 
 pub struct InstallMcpServer {
     studio_client_config: StudioClientConfig,
     mcp_server_version: McpServerVersion,
+    origin: Option<RequestOrigin>,
 }
 
 impl InstallMcpServer {
@@ -43,7 +40,14 @@ impl InstallMcpServer {
         InstallMcpServer {
             mcp_server_version,
             studio_client_config,
+            origin: None,
         }
+    }
+
+    /// Records where the MCP server version came from, to name if the
+    /// release it asks for has been withdrawn.
+    pub fn requested_by(self, origin: Option<RequestOrigin>) -> Self {
+        Self { origin, ..self }
     }
 }
 
@@ -63,37 +67,23 @@ impl InstallBinary for InstallMcpServer {
             plugin: Some(plugin),
             elv2_license_accepter,
         };
-        let exe = install_command
+        let provenance = install_command
             .get_versioned_plugin(
                 override_install_path,
                 self.studio_client_config.clone(),
                 skip_update,
+                self.origin.clone(),
             )
             .await
-            .map_err(|err| InstallMcpServerError::MissingDependency {
-                err: err.to_string(),
+            .map_err(|err| match err.plugin_failure() {
+                Some(failure) => InstallMcpServerError::Plugin(Box::new(failure.clone())),
+                None => InstallMcpServerError::MissingDependency {
+                    err: err.to_string(),
+                },
             })?;
-        let version = version_from_path(&exe)?;
-        let binary = McpServerBinary::new(exe, version);
+        let binary = McpServerBinary::new(provenance.path.clone(), provenance);
         Ok(binary)
     }
-}
-
-fn version_from_path(path: &Utf8Path) -> Result<Version, InstallMcpServerError> {
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| InstallMcpServerError::MissingFilename {
-            path: path.to_path_buf(),
-        })?;
-    let without_exe = file_name.strip_suffix(".exe").unwrap_or(file_name);
-    let without_prefix = without_exe
-        .strip_prefix("apollo-mcp-server-v")
-        .unwrap_or(without_exe);
-    let version = Version::parse(without_prefix).map_err(|err| InstallMcpServerError::Semver {
-        input: without_prefix.to_string(),
-        source: err,
-    })?;
-    Ok(version)
 }
 
 #[cfg(test)]
@@ -144,10 +134,13 @@ mod tests {
             false,
             ClientBuilder::default(),
             ClientTimeout::default(),
-        );
+        )
+        .with_download_host(mock_server_endpoint.clone());
         let override_install_path = NamedTempFile::new("override_path")?;
-        let install_mcp_server =
-            InstallMcpServer::new(McpServerVersion::Latest, studio_client_config);
+        let install_mcp_server = InstallMcpServer::new(
+            McpServerVersion::Latest,
+            studio_client_config.with_allow_automatic_download(true),
+        );
         http_server.mock(|when, then| {
             when.is_true(|request| {
                 request.method() == Method::HEAD
@@ -191,19 +184,13 @@ mod tests {
                 .header("Content-Type", "application/octet-stream")
                 .body(&finished_archive_bytes);
         });
-        let binary = temp_env::async_with_vars(
-            [("APOLLO_ROVER_DOWNLOAD_HOST", Some(mock_server_endpoint))],
-            async {
-                install_mcp_server
-                    .install(
-                        Utf8PathBuf::from_path_buf(override_install_path.to_path_buf()).ok(),
-                        license_accepter,
-                        false,
-                    )
-                    .await
-            },
-        )
-        .await;
+        let binary = install_mcp_server
+            .install(
+                Utf8PathBuf::from_path_buf(override_install_path.to_path_buf()).ok(),
+                license_accepter,
+                false,
+            )
+            .await;
         let subject = assert_that!(binary).is_ok().subject;
         assert_that!(subject.version()).is_equal_to(&Version::from_str("0.1.0")?);
 

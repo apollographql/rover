@@ -2,15 +2,12 @@ use anyhow::anyhow;
 use clap::Parser;
 use config::Profile;
 use houston as config;
-use rover_print::print::Print;
-#[cfg(feature = "oauth")]
-use rover_print::print::PrintExt;
+use rover_print::print::{Print, PrintExt};
 use rover_std::Style;
-use serde::Serialize;
 
 use crate::{RoverError, RoverErrorSuggestion, RoverOutput, RoverResult, options::ProfileOpt};
 
-#[derive(Debug, Serialize, Parser)]
+#[derive(Debug, Parser)]
 /// Authenticate a configuration profile with an API key
 ///
 /// Running this command with a --profile <name> argument will create a new
@@ -21,22 +18,23 @@ use crate::{RoverError, RoverErrorSuggestion, RoverOutput, RoverResult, options:
 /// a profile named "default".
 ///
 /// Run `rover docs open api-key` for more details on Apollo's API keys.
-pub struct Auth {
-    #[clap(flatten)]
-    profile: ProfileOpt,
-}
+pub struct Auth {}
 
 impl Auth {
-    #[cfg_attr(not(feature = "oauth"), allow(unused_variables))]
-    pub fn run(&self, config: config::Config, stderr: &impl Print) -> RoverResult<RoverOutput> {
-        #[cfg(feature = "oauth")]
+    pub fn run(
+        &self,
+        config: config::Config,
+        profile: &ProfileOpt,
+        stderr: &impl Print,
+    ) -> RoverResult<RoverOutput> {
         stderr.warnln(
             "OAuth authentication is now available - consider running `rover auth login` instead of storing a Personal API Key.",
         );
 
         let api_key = api_key_prompt()?;
-        Profile::set_api_key(&self.profile.profile_name, &config, &api_key)?;
-        Profile::get_credential(&self.profile.profile_name, &config).map(|_| {
+        let profile_handle = Profile::new(&profile.profile_name, &config);
+        profile_handle.set_api_key(&api_key)?;
+        profile_handle.get_credential().map(|_| {
             eprintln!("Successfully saved API key. Consider running `rover config whoami` to verify your API authentication.");
         })?;
         Ok(RoverOutput::EmptySuccess)
@@ -86,10 +84,9 @@ mod tests {
     fn it_can_set_default_api_key() {
         let config = get_config(None);
 
-        Profile::set_api_key(DEFAULT_PROFILE, &config, DEFAULT_KEY).unwrap();
-        let result = Profile::get_credential(DEFAULT_PROFILE, &config)
-            .unwrap()
-            .api_key;
+        let profile_handle = Profile::new(DEFAULT_PROFILE, &config);
+        profile_handle.set_api_key(DEFAULT_KEY).unwrap();
+        let result = profile_handle.get_credential().unwrap().api_key;
         assert_eq!(result, DEFAULT_KEY);
     }
 
@@ -98,10 +95,9 @@ mod tests {
     fn it_can_set_custom_api_key() {
         let config = get_config(None);
 
-        Profile::set_api_key(CUSTOM_PROFILE, &config, CUSTOM_KEY).unwrap();
-        let result = Profile::get_credential(CUSTOM_PROFILE, &config)
-            .unwrap()
-            .api_key;
+        let profile_handle = Profile::new(CUSTOM_PROFILE, &config);
+        profile_handle.set_api_key(CUSTOM_KEY).unwrap();
+        let result = profile_handle.get_credential().unwrap().api_key;
         assert_eq!(result, CUSTOM_KEY);
     }
 

@@ -5,29 +5,125 @@ on:
 name: Claude Code Review
 jobs:
   claude-review:
+    # Pull requests from forks get no OIDC token or secrets, so this can only
+    # fail there. Moving it to `pull_request_target` would point a job with
+    # write access and our API key at untrusted content. A maintainer can ask
+    # for a review on a fork's pull request by commenting `@claude` instead.
     if: >-
       !contains(fromJSON('["renovate[bot]", "dependabot[bot]"]'), github.event.pull_request.user.login)
+      && github.event.pull_request.head.repo.full_name == github.repository
+    # A newer push replaces the review of the older one. Overlapping runs would
+    # also each snapshot before the other posts, leaving one review unhidden.
+    concurrency:
+      group: claude-review-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
       pull-requests: write
       issues: read
       actions: read
       id-token: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
 
+      # Remember what Claude's earlier reviews left, before this run adds a
+      # new review, so only those get cleaned up afterwards. The review
+      # command posts its findings as inline comments on a review with an
+      # empty body, and its summary as a separate conversation comment
+      # starting with its heading. Take the unresolved review threads Claude
+      # started and those summary comments. The `@claude` mention workflow
+      # posts as the same bot, but it answers in threads people started or
+      # in comments without that heading, so its answers are left alone.
+      - name: Snapshot previous Claude review threads and summaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OWNER: ${{ github.repository_owner }}
+          REPO: ${{ github.event.repository.name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          gh api graphql --paginate -F owner="$OWNER" -F repo="$REPO" -F number="$PR_NUMBER" -f query='
+            query($owner: String!, $repo: String!, $number: Int!, $endCursor: String) {
+              repository(owner: $owner, name: $repo) {
+                pullRequest(number: $number) {
+                  reviewThreads(first: 100, after: $endCursor) {
+                    pageInfo { hasNextPage endCursor }
+                    nodes { id isResolved comments(first: 1) { nodes { author { login } } } }
+                  }
+                }
+              }
+            }' \
+            --jq '.data.repository.pullRequest.reviewThreads.nodes[]
+                  | select((.isResolved | not) and .comments.nodes[0].author.login == "claude")
+                  | .id' \
+            > "$RUNNER_TEMP/previous-claude-threads.txt"
+          gh api graphql --paginate -F owner="$OWNER" -F repo="$REPO" -F number="$PR_NUMBER" -f query='
+            query($owner: String!, $repo: String!, $number: Int!, $endCursor: String) {
+              repository(owner: $owner, name: $repo) {
+                pullRequest(number: $number) {
+                  comments(first: 100, after: $endCursor) {
+                    pageInfo { hasNextPage endCursor }
+                    nodes { id isMinimized body author { login } }
+                  }
+                }
+              }
+            }' \
+            --jq '.data.repository.pullRequest.comments.nodes[]
+                  | select(.author.login == "claude" and (.isMinimized | not) and (.body | startswith("## Code review")))
+                  | .id' \
+            > "$RUNNER_TEMP/previous-claude-summaries.txt"
+          echo "Found $(wc -l < "$RUNNER_TEMP/previous-claude-threads.txt") unresolved Claude review threads and $(wc -l < "$RUNNER_TEMP/previous-claude-summaries.txt") earlier review summaries"
+
       - name: Run Claude Code Review
         id: claude-review
-        uses: anthropics/claude-code-action@v1
+        uses: anthropics/claude-code-action@d305b0f28abc435c6c13fb5a49abec683fbfc74f # v1.0.296
+        env:
+          # The review command runs its reviewers as subagents. Run in the
+          # background, they're abandoned when the main turn ends, and the
+          # run finishes without posting a review. In the foreground, the
+          # command waits for every reviewer before it posts.
+          CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1"
         with:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
           plugin_marketplaces: 'https://github.com/anthropics/claude-code.git'
           plugins: 'code-review@claude-code-plugins'
-          prompt: '/code-review:code-review ${{ github.repository }}/pull/${{ github.event.pull_request.number }} --comment'
+          # The review command stops on a pull request Claude has already
+          # reviewed, but each push here is a request to review the new head.
+          # The step after this resolves the earlier review's threads.
+          prompt: |
+            /code-review:code-review ${{ github.repository }}/pull/${{ github.event.pull_request.number }} --comment
+
+            Review the current head even if Claude has already reviewed an earlier commit of this pull request: this run follows new commits, and the earlier review's threads are resolved once this one posts.
           show_full_output: true
+          # The action asks for a GitHub App token with `contents: write` unless
+          # told otherwise. Claude only reviews and comments here, so it can't
+          # push.
           additional_permissions: |
             actions: read
+            contents: read
+
+      # Only after the new review has posted, so a failed run leaves the last
+      # good review visible. A failure on one thread or comment shouldn't fail
+      # the job, since the review itself already succeeded.
+      - name: Resolve previous Claude review threads and hide old summaries
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          while read -r thread_id; do
+            [ -n "$thread_id" ] || continue
+            gh api graphql \
+              -f query='mutation($id: ID!) { resolveReviewThread(input: {threadId: $id}) { thread { isResolved } } }' \
+              -f id="$thread_id" >/dev/null \
+              || echo "::warning::Could not resolve review thread $thread_id"
+          done < "$RUNNER_TEMP/previous-claude-threads.txt"
+          while read -r comment_id; do
+            [ -n "$comment_id" ] || continue
+            gh api graphql \
+              -f query='mutation($id: ID!) { minimizeComment(input: {subjectId: $id, classifier: OUTDATED}) { minimizedComment { isMinimized } } }' \
+              -f id="$comment_id" >/dev/null \
+              || echo "::warning::Could not hide comment $comment_id"
+          done < "$RUNNER_TEMP/previous-claude-summaries.txt"

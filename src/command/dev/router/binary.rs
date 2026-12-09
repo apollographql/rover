@@ -5,6 +5,7 @@ use std::{
     io,
     net::{AddrParseError, SocketAddr},
     process::{ExitStatus, Stdio},
+    sync::Arc,
 };
 
 use buildstructor::Builder;
@@ -22,10 +23,18 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tower::{Service, ServiceExt};
 
+#[cfg(test)]
+use crate::command::install::{PluginLevel, PluginSource};
 use crate::{
-    command::dev::router::config::{RouterAddress, RouterHost, RouterPort},
+    command::{
+        dev::router::config::{RouterAddress, RouterHost, RouterPort},
+        install::PluginProvenance,
+    },
     subtask::SubtaskHandleUnit,
-    utils::effect::exec::{ExecCommandConfig, ExecCommandOutput},
+    utils::{
+        effect::exec::{ExecCommandConfig, ExecCommandOutput},
+        lifecycle,
+    },
 };
 
 pub enum RouterLog {
@@ -142,13 +151,23 @@ pub enum RunRouterBinaryError {
 #[cfg_attr(test, derive(derive_getters::Getters))]
 pub struct RouterBinary {
     exe: Utf8PathBuf,
-    #[allow(unused)]
-    version: Version,
+    #[cfg_attr(test, getter(skip))]
+    provenance: PluginProvenance,
 }
 
 impl RouterBinary {
-    pub const fn new(exe: Utf8PathBuf, version: Version) -> RouterBinary {
-        RouterBinary { exe, version }
+    pub const fn new(exe: Utf8PathBuf, provenance: PluginProvenance) -> RouterBinary {
+        RouterBinary { exe, provenance }
+    }
+
+    /// The exact version that was resolved (FR55) — see [`PluginProvenance::version`].
+    #[allow(unused)]
+    pub const fn version(&self) -> &Version {
+        &self.provenance.version
+    }
+
+    pub const fn provenance(&self) -> &PluginProvenance {
+        &self.provenance
     }
 }
 
@@ -161,6 +180,30 @@ pub struct RunRouterBinary<Spawn: Send> {
     log_level: Option<Level>,
     env: HashMap<String, String>,
     listen_address: RouterAddress,
+    license: Option<Utf8PathBuf>,
+    children: Arc<lifecycle::Children>,
+}
+
+impl<Spawn: Send> RunRouterBinary<Spawn> {
+    fn args(&self) -> Vec<String> {
+        let mut args = vec![
+            "--supergraph".to_string(),
+            self.supergraph_schema_path.to_string(),
+            "--hot-reload".to_string(),
+            "--config".to_string(),
+            self.config_path.to_string(),
+            "--log".to_string(),
+            self.log_level.unwrap_or(Level::INFO).to_string(),
+            "--dev".to_string(),
+            "--listen".to_string(),
+            self.listen_address.to_string(),
+        ];
+        if let Some(license) = &self.license {
+            args.push("--license".to_string());
+            args.push(license.to_string());
+        }
+        args
+    }
 }
 
 impl<Spawn> SubtaskHandleUnit for RunRouterBinary<Spawn>
@@ -177,19 +220,13 @@ where
     ) {
         let mut spawn = self.spawn.clone();
         let cancellation_token = cancellation_token.unwrap_or_default();
-        tokio::task::spawn(async move {
-            let args = vec![
-                "--supergraph".to_string(),
-                self.supergraph_schema_path.to_string(),
-                "--hot-reload".to_string(),
-                "--config".to_string(),
-                self.config_path.to_string(),
-                "--log".to_string(),
-                self.log_level.unwrap_or(Level::INFO).to_string(),
-                "--dev".to_string(),
-                "--listen".to_string(),
-                self.listen_address.to_string(),
-            ];
+        // The task is tracked by the harness from here, not only once it has a child, so that a
+        // signal arriving while the child is still being spawned waits for it instead of
+        // leaving it orphaned.
+        let children = Arc::clone(&self.children);
+        let stopping = children.stopping();
+        children.spawn(async move {
+            let args = self.args();
 
             let child = spawn
                 .ready()
@@ -273,30 +310,158 @@ where
                         });
                     }
 
-                    // Spawn a task that just sits listening to the Router binary, and if it
-                    // exits, fire an error to say so, such that we can stop Rover Dev
-                    // running if this happens.
-                    tokio::spawn({
-                        async move {
-                            tokio::select! {
-                                _ = cancellation_token.cancelled() => {
-                                    let _ = child.kill().await;
-                                },
-                                res = child.wait() => {
-                                    let _ = sender
-                                        .send(Err(RunRouterBinaryError::BinaryExited(res)))
-                                        .tap_err(|err| {
-                                            tracing::error!(
-                                                "Failed to send router stderr message. {:?}",
-                                                err
-                                            )
-                                        });
-                                }
-                            }
+                    // Sit listening to the router binary, and if it exits, fire an error to say so,
+                    // such that we can stop Rover Dev running if this happens. The harness stops
+                    // it too when a signal is about to end Rover without the command's own
+                    // cleanup.
+                    tokio::select! {
+                        _ = cancellation_token.cancelled() => {
+                            let _ = child.kill().await;
+                        },
+                        _ = stopping.cancelled() => {
+                            let _ = child.kill().await;
+                        },
+                        res = child.wait() => {
+                            let _ = sender
+                                .send(Err(RunRouterBinaryError::BinaryExited(res)))
+                                .tap_err(|err| {
+                                    tracing::error!(
+                                        "Failed to send router stderr message. {:?}",
+                                        err
+                                    )
+                                });
                         }
-                    });
+                    }
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::HashMap, net::IpAddr};
+
+    use camino::Utf8PathBuf;
+    use semver::Version;
+
+    use super::*;
+    use crate::command::dev::router::config::{RouterAddress, RouterHost, RouterPort};
+
+    struct MockSpawn;
+
+    fn test_binary() -> RunRouterBinary<MockSpawn> {
+        test_binary_with(MockSpawn, lifecycle::Children::new())
+    }
+
+    fn test_binary_with<Spawn: Send>(
+        spawn: Spawn,
+        children: Arc<lifecycle::Children>,
+    ) -> RunRouterBinary<Spawn> {
+        let router_address = RouterAddress::new(
+            Some(RouterHost::Default(IpAddr::V4(std::net::Ipv4Addr::new(
+                127, 0, 0, 1,
+            )))),
+            Some(RouterPort::Default(4000)),
+        );
+        RunRouterBinary::<Spawn>::builder()
+            .router_binary(RouterBinary::new(
+                Utf8PathBuf::from("/fake/path"),
+                PluginProvenance::new(
+                    "router",
+                    Version::parse("1.0.0").unwrap(),
+                    PluginSource::Installed,
+                    PluginLevel::Global,
+                    Utf8PathBuf::from("/fake/path"),
+                ),
+            ))
+            .config_path(Utf8PathBuf::from("/fake/config.yaml"))
+            .supergraph_schema_path(Utf8PathBuf::from("/fake/schema.graphql"))
+            .spawn(spawn)
+            .listen_address(router_address)
+            .env(HashMap::new())
+            .children(children)
+            .build()
+    }
+
+    #[test]
+    fn args_omit_license_when_not_set() {
+        let binary = test_binary();
+        assert!(!binary.args().contains(&"--license".to_string()));
+    }
+
+    #[test]
+    fn args_include_license_when_set() {
+        let binary = RunRouterBinary {
+            license: Some(Utf8PathBuf::from("/fake/license.jwt")),
+            ..test_binary()
+        };
+        let args = binary.args();
+        let license_flag_index = args
+            .iter()
+            .position(|arg| arg == "--license")
+            .expect("--license flag should be present");
+        assert_eq!(args[license_flag_index + 1], "/fake/license.jwt");
+    }
+
+    /// A router is killed when the harness stops the process's children, and is reaped before
+    /// the stop returns, so it is gone by the time the process exits. This holds when the
+    /// router is already running and when the signal arrives while it is still being spawned,
+    /// in which case stopping must wait for it rather than return at once and leave it behind.
+    #[cfg(unix)]
+    #[rstest::rstest]
+    #[case::already_running(true)]
+    #[case::still_being_spawned(false)]
+    #[tokio::test]
+    async fn the_router_is_killed_when_the_harness_stops_children(
+        #[case] spawned_before_stop: bool,
+    ) {
+        use std::{sync::Mutex, time::Duration};
+
+        use tower::service_fn;
+
+        let pid = Arc::new(Mutex::new(None));
+        let spawn = service_fn({
+            let pid = Arc::clone(&pid);
+            move |_: ExecCommandConfig| {
+                let pid = Arc::clone(&pid);
+                async move {
+                    let child = tokio::process::Command::new("sleep")
+                        .arg("60")
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .spawn()?;
+                    *pid.lock().unwrap() = child.id();
+                    Ok::<_, io::Error>(child)
+                }
+            }
+        });
+        let children = lifecycle::Children::new();
+        let binary = test_binary_with(spawn, Arc::clone(&children));
+        let (sender, _logs) = tokio::sync::mpsc::unbounded_channel();
+        binary.handle(sender, None);
+
+        if spawned_before_stop {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while pid.lock().unwrap().is_none() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the router should have been spawned");
+        }
+        children.stop(Duration::from_secs(5)).await;
+
+        let pid = pid
+            .lock()
+            .unwrap()
+            .expect("the router should have been spawned");
+        let still_running = std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        assert!(!still_running, "the router child {pid} outlived the stop");
     }
 }

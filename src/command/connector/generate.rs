@@ -1,14 +1,13 @@
 use std::path::PathBuf;
 
 use clap::Parser;
-use serde::Serialize;
 
 use crate::{
-    RoverOutput, RoverResult, composition::supergraph::binary::SupergraphBinary,
-    utils::effect::exec::TokioCommand,
+    RoverOutput, RoverResult, command::connector::output::ConnectorGenerateOutput,
+    composition::supergraph::binary::SupergraphBinary, utils::effect::exec::TokioCommand,
 };
 
-#[derive(Debug, Parser, Clone, Serialize)]
+#[derive(Debug, Parser, Clone)]
 pub struct GenerateConnector {
     /// Sets the name of the generate file (`<name>.graphql` will be generated file`).
     ///
@@ -56,6 +55,10 @@ impl GenerateConnector {
                 self.quiet,
             )
             .await?;
-        Ok(result)
+        Ok(RoverOutput::CliOutput(Box::new(ConnectorGenerateOutput {
+            output: result,
+            // The only plugin a connector subcommand resolves (FR57).
+            plugins: vec![supergraph_binary.provenance().clone()],
+        })))
     }
 }

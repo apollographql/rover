@@ -1,7 +1,9 @@
 use clap::Parser;
-use rover_client::operations::subgraph::delete::{self, SubgraphDeleteInput};
+use rover_client::operations::subgraph::{
+    delete::{self, SubgraphDeleteInput},
+    preview,
+};
 use rover_std::{Style, prompt};
-use serde::Serialize;
 
 use crate::{
     RoverOutput, RoverResult,
@@ -9,16 +11,13 @@ use crate::{
     utils::client::StudioClientConfig,
 };
 
-#[derive(Debug, Serialize, Parser)]
+#[derive(Debug, Parser)]
 pub struct Delete {
     #[clap(flatten)]
     graph: GraphRefOpt,
 
     #[clap(flatten)]
     subgraph: SubgraphOpt,
-
-    #[clap(flatten)]
-    profile: ProfileOpt,
 
     /// Skips the step where the command asks for user confirmation before
     /// deleting the subgraph. Also skips preview of build errors that
@@ -28,35 +27,37 @@ pub struct Delete {
 }
 
 impl Delete {
-    pub async fn run(&self, client_config: StudioClientConfig) -> RoverResult<RoverOutput> {
-        let client = client_config.get_authenticated_client(&self.profile)?;
-        eprintln!(
-            "Checking for build errors resulting from deleting subgraph {} from {} using credentials from the {} profile.",
-            Style::Link.paint(&self.subgraph.subgraph_name),
-            Style::Link.paint(self.graph.graph_ref.to_string()),
-            Style::Command.paint(&self.profile.profile_name)
-        );
+    pub async fn run(
+        &self,
+        client_config: StudioClientConfig,
+        checks_timeout_seconds: u64,
+        profile: &ProfileOpt,
+    ) -> RoverResult<RoverOutput> {
+        let client = client_config.get_authenticated_client(profile)?;
 
         // this is probably the normal path -- preview a subgraph delete
         // and make the user confirm it manually.
         if !self.confirm {
-            let dry_run = true;
-            // run delete with dryRun, so we can preview build errors
-            let delete_dry_run_response = delete::run(
+            eprintln!(
+                "Checking for build errors resulting from deleting subgraph {} from {} using credentials from the {} profile.",
+                Style::Link.paint(&self.subgraph.subgraph_name),
+                Style::Link.paint(self.graph.graph_ref.to_string()),
+                Style::Command.paint(&profile.profile_name)
+            );
+            let delete_check_response = delete::check(
                 SubgraphDeleteInput {
                     graph_ref: self.graph.graph_ref.clone(),
                     subgraph: self.subgraph.subgraph_name.clone(),
-                    dry_run,
                 },
-                &client,
+                preview::compose_and_filter_preview_run_service(&client, checks_timeout_seconds),
             )
             .await?;
 
             RoverOutput::SubgraphDeleteResponse {
                 graph_ref: self.graph.graph_ref.clone(),
                 subgraph: self.subgraph.subgraph_name.clone(),
-                dry_run,
-                delete_response: delete_dry_run_response,
+                dry_run: true,
+                delete_response: delete_check_response,
             }
             .get_stdout()?;
 
@@ -67,13 +68,10 @@ impl Delete {
             }
         }
 
-        let dry_run = false;
-
         let delete_response = delete::run(
             SubgraphDeleteInput {
                 graph_ref: self.graph.graph_ref.clone(),
                 subgraph: self.subgraph.subgraph_name.clone(),
-                dry_run,
             },
             &client,
         )
@@ -82,7 +80,7 @@ impl Delete {
         Ok(RoverOutput::SubgraphDeleteResponse {
             graph_ref: self.graph.graph_ref.clone(),
             subgraph: self.subgraph.subgraph_name.clone(),
-            dry_run,
+            dry_run: false,
             delete_response,
         })
     }

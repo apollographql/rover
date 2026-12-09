@@ -8,11 +8,12 @@ use serde_json::Value;
 
 use crate::{
     RoverOutput, RoverResult,
+    command::connector::output::ConnectorRunOutput,
     composition::supergraph::binary::SupergraphBinary,
     utils::{effect::exec::TokioCommand, table},
 };
 
-#[derive(Debug, Parser, Clone, Serialize)]
+#[derive(Debug, Parser, Clone)]
 pub struct RunConnector {
     /// The path to the schema file containing the connector.
     ///
@@ -85,7 +86,11 @@ impl RunConnector {
                 self.variables.clone(),
             )
             .await?;
-        Ok(result)
+        Ok(RoverOutput::CliOutput(Box::new(ConnectorRunOutput {
+            output: result,
+            // The only plugin a connector subcommand resolves (FR57).
+            plugins: vec![supergraph_binary.provenance().clone()],
+        })))
     }
 
     pub fn format_output(output: &RunConnectorOutput) -> String {

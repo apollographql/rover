@@ -1,4 +1,11 @@
-use std::{collections::HashMap, convert::TryFrom, env, fmt::Debug, time::Duration};
+use std::{
+    collections::HashMap,
+    convert::TryFrom,
+    env,
+    fmt::Debug,
+    io::{stdin, IsTerminal},
+    time::Duration,
+};
 
 use camino::Utf8PathBuf;
 use ci_info::types::Vendor as CiVendor;
@@ -10,11 +17,11 @@ use serde::Serialize;
 use uuid::Uuid;
 use wsl::is_wsl;
 
-use crate::{Report, SputnikError};
+use crate::{GraphIdHash, Report, SputnikError};
 
-/// Timeout for reporting telemetry. Note that this includes the entire time to make the request
-/// and receive the response, including on the client side. This is not just the server latency.
-const REPORT_TIMEOUT: Duration = Duration::from_secs(1);
+/// The most that reporting telemetry may delay process exit, in total. This covers the entire
+/// time to make the request, including name resolution and connecting, not just server latency.
+const REPORT_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// The Session represents a usage of the CLI analogous to a web session
 /// It contains the "url" (command path + flags) but doesn't contain any
@@ -43,6 +50,21 @@ pub struct Session {
     /// The current version of the CLI
     cli_version: Version,
 
+    /// Whether the invocation looks automated or interactive
+    invocation_mode: InvocationMode,
+
+    /// How the command ended
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outcome: Option<Outcome>,
+
+    /// Wall-clock milliseconds the command ran for, once it has completed
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duration_ms: Option<u64>,
+    /// A one-way identifier of the graph the command ran against. It is omitted when the
+    /// command has no graph ref to derive it from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    graph_id_hash: Option<GraphIdHash>,
+
     /// Where the telemetry data is being reported to
     #[serde(skip_serializing)]
     reporting_info: ReportingInfo,
@@ -50,6 +72,49 @@ pub struct Session {
     /// The reqwest Client sputnik uses to send telemetry data
     #[serde(skip_serializing)]
     client: Client,
+}
+
+/// A coarse classification of the context an invocation ran in. It never carries anything
+/// that identifies a machine or a person.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InvocationMode {
+    /// CI was detected, or standard input isn't a terminal
+    Automated,
+
+    /// Everything else, including a terminal user whose output is piped
+    Interactive,
+}
+
+impl InvocationMode {
+    const fn detect(is_ci: bool, stdin_is_terminal: bool) -> Self {
+        if is_ci || !stdin_is_terminal {
+            InvocationMode::Automated
+        } else {
+            InvocationMode::Interactive
+        }
+    }
+}
+
+/// How a command ended.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    /// The command completed with exit code 0
+    Success,
+
+    /// The command failed for a reason the user can correct, or completed by design with a
+    /// non-zero exit code
+    UserError,
+
+    /// The command failed for a reason the user can't correct
+    InternalError,
+
+    /// The command failed because a server couldn't be reached or a request couldn't complete
+    ConnectionError,
+
+    /// The command was stopped by a signal before it completed
+    Terminated,
 }
 
 /// Platform represents the platform the CLI is being run from
@@ -101,11 +166,9 @@ impl Session {
         let cwd_hash = get_cwd_hash(&current_dir);
         let remote_url_hash = get_repo_hash();
 
-        let continuous_integration = if ci_info::is_ci() {
-            ci_info::get().vendor
-        } else {
-            None
-        };
+        let is_ci = ci_info::is_ci();
+        let invocation_mode = InvocationMode::detect(is_ci, stdin().is_terminal());
+        let continuous_integration = if is_ci { ci_info::get().vendor } else { None };
 
         let os = if is_wsl() {
             "wsl".to_string()
@@ -129,13 +192,48 @@ impl Session {
             remote_url_hash,
             platform,
             cli_version,
+            invocation_mode,
+            outcome: None,
+            duration_ms: None,
+            graph_id_hash: None,
             reporting_info,
             client,
         })
     }
 
-    /// sends anonymous usage data to the endpoint defined in ReportingInfo.
+    /// records how the command ended.
+    pub const fn with_outcome(mut self, outcome: Outcome) -> Self {
+        self.outcome = Some(outcome);
+        self
+    }
+
+    /// records how long the command ran for, including writing its output and excluding the time
+    /// spent reporting.
+    pub fn with_duration(mut self, duration: Duration) -> Self {
+        self.duration_ms = Some(u64::try_from(duration.as_millis()).unwrap_or(u64::MAX));
+        self
+    }
+
+    /// adds the identifier of the graph the command ran against. An event for a command with no
+    /// graph ref is sent without one, so there is nothing to call this with.
+    pub fn with_graph_id_hash(mut self, graph_id_hash: GraphIdHash) -> Self {
+        self.graph_id_hash = Some(graph_id_hash);
+        self
+    }
+
+    /// sends anonymous usage data to the endpoint defined in ReportingInfo, giving up after
+    /// [`REPORT_TIMEOUT`] (250ms) however slow or unreachable the endpoint is.
+    ///
+    /// The budget is a plain `tokio::time::timeout` rather than `rover-http`'s `TimeoutLayer`,
+    /// because sputnik sends with a bare `reqwest::Client`, not a Tower service. Moving it onto
+    /// Tower is a separate refactor.
     pub async fn report(&self) -> Result<(), SputnikError> {
+        tokio::time::timeout(REPORT_TIMEOUT, self.send())
+            .await
+            .unwrap_or(Err(SputnikError::TimedOut))
+    }
+
+    async fn send(&self) -> Result<(), SputnikError> {
         // TODO: consider whether we want to disable non-production telemetry or at least document
         //  the reasoning for not using it
         if cfg!(debug_assertions) {
@@ -151,7 +249,6 @@ impl Session {
                 .body(body)
                 .header("User-Agent", &self.reporting_info.user_agent)
                 .header("Content-Type", "application/json")
-                .timeout(REPORT_TIMEOUT)
                 .send()
                 .await?;
         }
@@ -172,12 +269,11 @@ fn get_repo_hash() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::error::Error;
-
     use httpmock::{Method::POST, MockServer};
     use reqwest::Client;
     use rstest::*;
-    use speculoos::{assert_that, result::ResultAssertions};
+    use serde_json::json;
+    use speculoos::prelude::*;
 
     use super::*;
 
@@ -211,6 +307,10 @@ mod tests {
                 continuous_integration: None,
             },
             cli_version: Version::parse("0.0.0-test").unwrap(),
+            invocation_mode: InvocationMode::Interactive,
+            outcome: None,
+            duration_ms: None,
+            graph_id_hash: None,
             reporting_info: ReportingInfo {
                 is_telemetry_enabled: true,
                 endpoint: Url::parse(format!("http://0.0.0.0/{}", report_path()).as_str()).unwrap(),
@@ -218,6 +318,29 @@ mod tests {
             },
             client: Client::new(),
         }
+    }
+
+    #[rstest]
+    #[case::with_a_graph_ref(Some("015b2b8f"))]
+    #[case::without_one(None)]
+    fn the_graph_id_is_in_the_event_only_when_there_is_one(
+        session: Session,
+        #[case] graph_id_hash: Option<&str>,
+    ) {
+        let session = match graph_id_hash {
+            Some(graph_id_hash) => {
+                session.with_graph_id_hash(GraphIdHash::for_tests(graph_id_hash))
+            }
+            None => session,
+        };
+
+        let mut expected = serialized_event(None);
+        if let Some(graph_id_hash) = graph_id_hash {
+            expected["graph_id_hash"] = json!(graph_id_hash);
+        }
+        assert_that!(serde_json::to_value(&session))
+            .is_ok()
+            .is_equal_to(expected);
     }
 
     enum ReportCase {
@@ -271,26 +394,91 @@ mod tests {
             };
         });
 
+        let started = std::time::Instant::now();
         let res = session.report().await;
+        let elapsed = started.elapsed();
 
         if let ReportCase::TelemetryDisabled = case {
             // When telemetry is disabled, we should expect not outbound calls
             mocked.assert_calls(0);
         } else {
-            mocked.assert();
+            mocked.assert_calls(1);
         }
 
+        let res = res.map_err(|error| error.to_string());
         match case {
             ReportCase::Success | ReportCase::TelemetryDisabled => {
-                assert_that!(res).is_ok();
+                assert_that!(res).is_equal_to(Ok(()));
             }
             ReportCase::TimedOut => {
-                assert_that!(res).is_err().matches(|err| {
-                    err.source().unwrap().source().unwrap().to_string() == "operation timed out"
-                });
+                assert_that!(res)
+                    .is_equal_to(Err("Reporting anonymous usage data timed out.".to_string()));
+                // The report gives up at the budget, not before and not long after.
+                assert_that!(elapsed).is_greater_than_or_equal_to(REPORT_TIMEOUT);
+                assert_that!(elapsed).is_less_than(REPORT_TIMEOUT + Duration::from_millis(500));
             }
         };
 
         Ok(())
+    }
+
+    #[rstest]
+    #[case::ci(true, true, InvocationMode::Automated)]
+    #[case::ci_without_a_terminal(true, false, InvocationMode::Automated)]
+    #[case::piped_input(false, false, InvocationMode::Automated)]
+    #[case::terminal(false, true, InvocationMode::Interactive)]
+    fn environment_is_detected(
+        #[case] is_ci: bool,
+        #[case] stdin_is_terminal: bool,
+        #[case] expected: InvocationMode,
+    ) {
+        assert_that!(InvocationMode::detect(is_ci, stdin_is_terminal)).is_equal_to(expected);
+    }
+
+    /// The fixture's event as it serializes, with the given duration if the command has
+    /// completed.
+    fn serialized_event(duration_ms: Option<u64>) -> serde_json::Value {
+        let mut event = json!({
+            "command": {"name": "test-command", "arguments": {"cowbell": "--with-feeling"}},
+            "machine_id": "ffffffff-ffff-ffff-ffff-ffffffffffff",
+            "session_id": "00000000-0000-0000-0000-000000000000",
+            "cwd_hash": "current/working/directory",
+            "remote_url_hash": null,
+            "platform": {
+                "os": "rocks-and-lightning",
+                "arch": "itecture",
+                "continuous_integration": null
+            },
+            "cli_version": "0.0.0-test",
+            "invocation_mode": "interactive"
+        });
+        if let Some(duration_ms) = duration_ms {
+            event["duration_ms"] = json!(duration_ms);
+        }
+        event
+    }
+
+    #[rstest]
+    fn the_event_omits_duration_until_the_command_completes(session: Session) {
+        let body = serde_json::to_value(&session).unwrap();
+        assert_that!(body).is_equal_to(serialized_event(None));
+    }
+
+    #[rstest]
+    fn duration_is_whole_milliseconds(session: Session) {
+        let body =
+            serde_json::to_value(session.with_duration(Duration::from_micros(1_999_999))).unwrap();
+        assert_that!(body).is_equal_to(serialized_event(Some(1999)));
+    }
+
+    #[rstest]
+    #[case::success(Outcome::Success, "success")]
+    #[case::user_error(Outcome::UserError, "user_error")]
+    #[case::internal_error(Outcome::InternalError, "internal_error")]
+    #[case::connection_error(Outcome::ConnectionError, "connection_error")]
+    #[case::terminated(Outcome::Terminated, "terminated")]
+    fn outcome_is_reported(session: Session, #[case] outcome: Outcome, #[case] expected: &str) {
+        let body = serde_json::to_value(session.with_outcome(outcome)).unwrap();
+        assert_that!(body["outcome"]).is_equal_to(json!(expected));
     }
 }

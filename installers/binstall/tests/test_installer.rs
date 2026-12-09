@@ -40,6 +40,7 @@ fn test_install() {
         force_install: true, // necessary to bypass TTY prompt
         executable_location: executable_location_utf,
         override_install_path: Some(install_dir.clone()),
+        install_root: None,
     };
     installer.install().unwrap();
     let expected_install_path = install_dir.join(".test").join("bin").join("test");
@@ -74,10 +75,6 @@ pub async fn test_install_plugin() {
         let gzipped_tar = gzipped_plugin_tarball(plugin_contents, plugin_name);
         then.status(200).body(&gzipped_tar[..]);
     });
-    let _version_mock = server.mock(|when, then| {
-        when.method(Method::HEAD).path(format!("/{}", plugin_name));
-        then.status(200).header("x-version", "v1.0.0");
-    });
 
     let tarball_url = format!("http://{}/{}", address, plugin_name);
 
@@ -102,6 +99,7 @@ pub async fn test_install_plugin() {
         force_install: true,
         executable_location,
         override_install_path: Some(override_path),
+        install_root: None,
     };
 
     let http_service = ReqwestService::builder()
@@ -115,7 +113,7 @@ pub async fn test_install_plugin() {
         .build();
 
     let result = installer
-        .install_plugin(plugin_name, &tarball_url, service, true)
+        .install_plugin(plugin_name, &tarball_url, service, plugin_version)
         .await;
 
     assert_that!(result)

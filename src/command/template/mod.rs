@@ -6,18 +6,20 @@ mod r#use;
 
 use clap::Parser;
 pub use list::List;
-use serde::Serialize;
 pub use r#use::Use;
 
-use crate::{RoverOutput, RoverResult};
+use crate::{RoverOutput, RoverResult, cli::Rover, options::TemplatesApiOpt};
 
-#[derive(Debug, Clone, Parser, Serialize)]
+#[derive(Debug, Clone, Parser)]
 pub struct Template {
     #[clap(subcommand)]
     command: Command,
+
+    #[clap(flatten)]
+    templates_api: TemplatesApiOpt,
 }
 
-#[derive(Clone, Debug, Parser, Serialize)]
+#[derive(Clone, Debug, Parser)]
 enum Command {
     /// Use a template to generate code
     Use(Use),
@@ -27,10 +29,13 @@ enum Command {
 }
 
 impl Template {
-    pub(crate) async fn run(&self) -> RoverResult<RoverOutput> {
+    pub(crate) async fn run(&self, rover: &Rover) -> RoverResult<RoverOutput> {
+        let templates_api =
+            rover.resolve_templates_api(self.templates_api.templates_api.clone())?;
+        let templates_api = templates_api.as_deref();
         match &self.command {
-            Command::Use(use_template) => use_template.run().await,
-            Command::List(list) => list.run().await,
+            Command::Use(use_template) => use_template.run(templates_api).await,
+            Command::List(list) => list.run(templates_api).await,
         }
     }
 }

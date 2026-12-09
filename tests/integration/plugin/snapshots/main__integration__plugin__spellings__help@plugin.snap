@@ -1,0 +1,21 @@
+---
+source: tests/integration/plugin/spellings.rs
+expression: own
+---
+Plugin management commands
+
+Usage: rover plugin [OPTIONS] <COMMAND>
+
+Commands:
+  install
+          Download and install an officially supported plugin
+  list
+          List the plugins installed in this project and globally
+  uninstall
+          Remove installed plugins from this project, or globally
+  resolve
+          Re-resolve every plugin `rover.yaml` declares and rebuild the lockfile from the result
+  help
+          Print this message or the help of the given subcommand(s)
+
+Options:

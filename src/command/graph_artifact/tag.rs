@@ -2,14 +2,11 @@ use clap::Parser;
 use rover_client::operations::graph_artifact::tag::{
     self, AssignGraphArtifactTagInput, GraphArtifactInput,
 };
-use serde::Serialize;
 
 use crate::{RoverOutput, RoverResult, options::ProfileOpt, utils::client::StudioClientConfig};
 
-#[derive(Debug, Serialize, Parser)]
+#[derive(Debug, Parser)]
 pub struct Tag {
-    #[clap(flatten)]
-    profile: ProfileOpt,
     #[arg(long)]
     graph_id: String,
     tag: String,
@@ -17,7 +14,7 @@ pub struct Tag {
     resource_id: ResourceID,
 }
 
-#[derive(Debug, Clone, Serialize, Parser)]
+#[derive(Debug, Clone, Parser)]
 #[group(required = true, multiple = false)]
 struct ResourceID {
     #[arg(short, long)]
@@ -27,8 +24,12 @@ struct ResourceID {
 }
 
 impl Tag {
-    pub async fn run(&self, client_config: StudioClientConfig) -> RoverResult<RoverOutput> {
-        let client = client_config.get_authenticated_client(&self.profile)?;
+    pub async fn run(
+        &self,
+        client_config: StudioClientConfig,
+        profile: &ProfileOpt,
+    ) -> RoverResult<RoverOutput> {
+        let client = client_config.get_authenticated_client(profile)?;
 
         let input = AssignGraphArtifactTagInput {
             graph_id: self.graph_id.clone(),

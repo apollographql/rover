@@ -8,7 +8,7 @@ use rover_std::Style;
 use rover_studio::types::GraphRef;
 use serde::Serialize;
 
-use crate::utils::env::RoverEnvKey;
+use crate::{plugin::error::PluginNextStep, utils::env::RoverEnvKey};
 
 /// `Suggestion` contains possible suggestions for remedying specific errors.
 #[derive(Clone, Serialize, Debug)]
@@ -48,6 +48,9 @@ pub enum RoverErrorSuggestion {
     FixCompositionErrors {
         num_subgraphs: usize,
     },
+    /// Composition failed on a project that never opted in to Federation 2 and whose subgraphs
+    /// don't either, so the cause may be subgraphs that still need migrating.
+    MigrateToFederationTwo,
     FixContractPublishErrors,
     FixCheckFailures,
     FixOperationsInSchema {
@@ -101,6 +104,8 @@ pub enum RoverErrorSuggestion {
         launch_id: String,
     },
     CheckOrganizationId,
+    /// The next step for a plugin failure, which names the plugin.
+    Plugin(PluginNextStep),
 }
 
 impl Display for RoverErrorSuggestion {
@@ -215,11 +220,13 @@ impl Display for RoverErrorSuggestion {
                 "When trying to compose with a local .graphql file, make sure you supply a `routing_url` in your config YAML.".to_string()
             }
             NewUserNoProfiles => {
-                format!("It looks like you may be new here. Welcome! To authenticate with Apollo Studio, run {}, or set {} to a valid Apollo Studio API key.",
-                    Style::Command.paint("`rover config auth`"), Style::Command.paint(format!("`${}`", RoverEnvKey::Key))
+                format!("It looks like you may be new here. Welcome! To authenticate with Apollo Studio, run {}, or run {} to store a Personal API Key. In CI, set {} to a valid Apollo Studio API key, or {} and {} to a client-credential pair.",
+                    Style::Command.paint("`rover auth login`"), Style::Command.paint("`rover config auth`"), Style::Command.paint(format!("`${}`", RoverEnvKey::Key)),
+                    Style::Command.paint("`$APOLLO_CLIENT_ID`"), Style::Command.paint("`$APOLLO_CLIENT_SECRET`")
                 )
             }
             Adhoc(msg) => msg.to_string(),
+            Plugin(step) => step.to_string(),
             CheckServerConnection => "Make sure the endpoint is accepting connections and is spelled correctly".to_string(),
             CheckResponseType => "Make sure the endpoint you specified is returning JSON data as its response".to_string(),
             ConvertGraphToSubgraph => "If you are sure you want to convert a non-federated graph to a subgraph, you can re-run the same command with a `--convert` flag.".to_string(),
@@ -241,6 +248,11 @@ impl Display for RoverErrorSuggestion {
                 };
                 format!("{} See {} for more information on resolving build errors.", prefix, Style::Link.paint("https://www.apollographql.com/docs/federation/errors/"))
             },
+            MigrateToFederationTwo => format!(
+                "None of your subgraphs use the {} directive, so they may have been written for Federation 1, which Rover no longer supports. If so, they need migrating to Federation 2, and that may be what's causing these errors. See {} for how to migrate.",
+                Style::Command.paint("`@link`"),
+                Style::Link.paint(crate::federation::FEDERATION_2_MIGRATION_URL)
+            ),
             FixContractPublishErrors => {
                 format!("Try resolving any configuration errors, and publish the configuration with the {} command.", Style::Command.paint("`rover contract publish`"))
             },

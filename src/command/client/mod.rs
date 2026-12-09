@@ -4,17 +4,16 @@ mod extract;
 
 use clap::Parser;
 use rover_client::shared::GitContext;
-use serde::Serialize;
 
-use crate::{RoverOutput, RoverResult, utils::client::StudioClientConfig};
+use crate::{RoverOutput, RoverResult, options::ProfileOpt, utils::client::StudioClientConfig};
 
-#[derive(Debug, Serialize, Parser)]
+#[derive(Debug, Parser)]
 pub struct Client {
     #[clap(subcommand)]
     command: Command,
 }
 
-#[derive(Debug, Serialize, Parser)]
+#[derive(Debug, Parser)]
 pub enum Command {
     /// Validate operations in .graphql files against a graph
     Check(check::Check),
@@ -28,9 +27,10 @@ impl Client {
         &self,
         client_config: StudioClientConfig,
         git_context: GitContext,
+        profile: &ProfileOpt,
     ) -> RoverResult<RoverOutput> {
         match &self.command {
-            Command::Check(command) => command.run(client_config, git_context).await,
+            Command::Check(command) => command.run(client_config, git_context, profile).await,
             Command::Extract(command) => command.run().await,
         }
     }

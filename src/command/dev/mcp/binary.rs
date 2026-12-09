@@ -4,6 +4,7 @@ use std::{
     fmt::Formatter,
     io,
     process::{ExitStatus, Stdio},
+    sync::Arc,
 };
 
 use buildstructor::Builder;
@@ -20,9 +21,12 @@ use tokio_util::sync::CancellationToken;
 use tower::{Service, ServiceExt};
 
 use crate::{
-    command::dev::router::config::RouterAddress,
+    command::{dev::router::config::RouterAddress, install::PluginProvenance},
     subtask::SubtaskHandleUnit,
-    utils::effect::exec::{ExecCommandConfig, ExecCommandOutput},
+    utils::{
+        effect::exec::{ExecCommandConfig, ExecCommandOutput},
+        lifecycle,
+    },
 };
 
 pub enum McpServerLog {
@@ -63,12 +67,23 @@ pub enum RunMcpServerBinaryError {
 #[allow(unused)]
 pub struct McpServerBinary {
     exe: Utf8PathBuf,
-    version: Version,
+    #[cfg_attr(test, getter(skip))]
+    provenance: PluginProvenance,
 }
 
 impl McpServerBinary {
-    pub const fn new(exe: Utf8PathBuf, version: Version) -> McpServerBinary {
-        McpServerBinary { exe, version }
+    pub const fn new(exe: Utf8PathBuf, provenance: PluginProvenance) -> McpServerBinary {
+        McpServerBinary { exe, provenance }
+    }
+
+    /// The exact version that was resolved (FR55) — see [`PluginProvenance::version`].
+    #[allow(unused)]
+    pub const fn version(&self) -> &Version {
+        &self.provenance.version
+    }
+
+    pub const fn provenance(&self) -> &PluginProvenance {
+        &self.provenance
     }
 }
 
@@ -81,6 +96,7 @@ pub struct RunMcpServerBinary<Spawn: Send> {
     router_url_path: Option<String>,
     mcp_config_path: Option<Utf8PathBuf>,
     env: HashMap<String, String>,
+    children: Arc<lifecycle::Children>,
 }
 
 impl<Spawn: Send> RunMcpServerBinary<Spawn> {
@@ -130,7 +146,12 @@ where
     ) {
         let mut spawn = self.spawn.clone();
         let cancellation_token = cancellation_token.unwrap_or_default();
-        tokio::task::spawn(async move {
+        // The task is tracked by the harness from here, not only once it has a child, so that a
+        // signal arriving while the child is still being spawned waits for it instead of
+        // leaving it orphaned.
+        let children = Arc::clone(&self.children);
+        let stopping = children.stopping();
+        children.spawn(async move {
             let child = spawn
                 .ready()
                 .and_then(|spawn| {
@@ -226,28 +247,28 @@ where
                         });
                     }
 
-                    // Spawn a task that just sits listening to the MCP Server binary, and if it
-                    // exits, fire an error to say so, such that we can stop Rover Dev
-                    // running if this happens.
-                    tokio::spawn({
-                        async move {
-                            tokio::select! {
-                                _ = cancellation_token.cancelled() => {
-                                    let _ = child.kill().await;
-                                },
-                                res = child.wait() => {
-                                    let _ = sender
-                                        .send(Err(RunMcpServerBinaryError::BinaryExited(res)))
-                                        .tap_err(|err| {
-                                            tracing::error!(
-                                                "Failed to send MCP server stderr message. {:?}",
-                                                err
-                                            )
-                                        });
-                                }
-                            }
+                    // Sit listening to the MCP server binary, and if it exits, fire an error to say so,
+                    // such that we can stop Rover Dev running if this happens. The harness stops
+                    // it too when a signal is about to end Rover without the command's own
+                    // cleanup.
+                    tokio::select! {
+                        _ = cancellation_token.cancelled() => {
+                            let _ = child.kill().await;
+                        },
+                        _ = stopping.cancelled() => {
+                            let _ = child.kill().await;
+                        },
+                        res = child.wait() => {
+                            let _ = sender
+                                .send(Err(RunMcpServerBinaryError::BinaryExited(res)))
+                                .tap_err(|err| {
+                                    tracing::error!(
+                                        "Failed to send MCP server stderr message. {:?}",
+                                        err
+                                    )
+                                });
                         }
-                    });
+                    }
                 }
             }
         });
@@ -262,7 +283,20 @@ mod tests {
     use semver::Version;
 
     use super::*;
-    use crate::command::dev::router::config::{RouterAddress, RouterHost, RouterPort};
+    use crate::command::{
+        dev::router::config::{RouterAddress, RouterHost, RouterPort},
+        install::{PluginLevel, PluginSource},
+    };
+
+    fn test_provenance() -> PluginProvenance {
+        PluginProvenance::new(
+            "apollo-mcp-server",
+            Version::parse("1.0.0").unwrap(),
+            PluginSource::Installed,
+            PluginLevel::Global,
+            Utf8PathBuf::from("/fake/path"),
+        )
+    }
 
     struct MockSpawn;
 
@@ -275,10 +309,7 @@ mod tests {
             Some(RouterPort::Default(4000)),
         );
 
-        let binary = McpServerBinary::new(
-            Utf8PathBuf::from("/fake/path"),
-            Version::parse("1.0.0").unwrap(),
-        );
+        let binary = McpServerBinary::new(Utf8PathBuf::from("/fake/path"), test_provenance());
 
         let router_url_path: Option<String> = None;
         let mcp_config_path: Option<Utf8PathBuf> = None;
@@ -291,6 +322,7 @@ mod tests {
             .and_router_url_path(router_url_path)
             .and_mcp_config_path(mcp_config_path)
             .env(HashMap::new())
+            .children(lifecycle::Children::new())
             .build();
 
         let env = runner.opts_into_env();
@@ -308,10 +340,7 @@ mod tests {
             Some(RouterPort::Default(4000)),
         );
 
-        let binary = McpServerBinary::new(
-            Utf8PathBuf::from("/fake/path"),
-            Version::parse("1.0.0").unwrap(),
-        );
+        let binary = McpServerBinary::new(Utf8PathBuf::from("/fake/path"), test_provenance());
 
         let mcp_config_path: Option<Utf8PathBuf> = None;
 
@@ -323,6 +352,7 @@ mod tests {
             .and_router_url_path(Some("/graphql".to_string()))
             .and_mcp_config_path(mcp_config_path)
             .env(HashMap::new())
+            .children(lifecycle::Children::new())
             .build();
 
         let env = runner.opts_into_env();
@@ -340,10 +370,7 @@ mod tests {
             Some(RouterPort::Default(4000)),
         );
 
-        let binary = McpServerBinary::new(
-            Utf8PathBuf::from("/fake/path"),
-            Version::parse("1.0.0").unwrap(),
-        );
+        let binary = McpServerBinary::new(Utf8PathBuf::from("/fake/path"), test_provenance());
 
         let mcp_config_path: Option<Utf8PathBuf> = None;
 
@@ -355,6 +382,7 @@ mod tests {
             .and_router_url_path(Some("/custom-path".to_string()))
             .and_mcp_config_path(mcp_config_path)
             .env(HashMap::new())
+            .children(lifecycle::Children::new())
             .build();
 
         let env = runner.opts_into_env();
@@ -372,10 +400,7 @@ mod tests {
             Some(RouterPort::Default(4000)),
         );
 
-        let binary = McpServerBinary::new(
-            Utf8PathBuf::from("/fake/path"),
-            Version::parse("1.0.0").unwrap(),
-        );
+        let binary = McpServerBinary::new(Utf8PathBuf::from("/fake/path"), test_provenance());
 
         // Setting the mcp endpoint via environment variable
         let env = HashMap::from([(
@@ -394,6 +419,7 @@ mod tests {
             .and_router_url_path(router_url_path)
             .and_mcp_config_path(mcp_config_path)
             .env(env)
+            .children(lifecycle::Children::new())
             .build();
 
         let env = runner.opts_into_env();

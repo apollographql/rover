@@ -2,13 +2,13 @@ use anyhow::anyhow;
 use clap::Parser;
 use houston as config;
 use houston::{CredentialOrigin, mask_key};
+use rover_auth::external_token::ExternalTokenOrigin;
 use rover_client::{
     RoverClientError,
-    blocking::StudioClient,
+    blocking::{StudioClient, StudioCredentialOrigin},
     operations::config::who_am_i::{self, Actor, RegistryIdentity},
 };
 use rover_print::{print::Print, style::StyledText};
-use serde::Serialize;
 
 use crate::{
     RoverError, RoverOutput, RoverResult,
@@ -16,11 +16,8 @@ use crate::{
     utils::{client::StudioClientConfig, env::RoverEnvKey},
 };
 
-#[derive(Debug, Serialize, Parser)]
+#[derive(Debug, Parser)]
 pub struct WhoAmI {
-    #[clap(flatten)]
-    profile: ProfileOpt,
-
     /// Unmask the API key that will be sent to Apollo Studio
     ///
     /// You should think very carefully before using this flag.
@@ -34,20 +31,45 @@ impl WhoAmI {
     pub async fn run(
         &self,
         client_config: StudioClientConfig,
+        profile: &ProfileOpt,
         stderr: &impl Print,
     ) -> RoverResult<RoverOutput> {
-        #[cfg(feature = "oauth")]
         stderr.print(&StyledText::plain(
             "note: `rover config whoami` is being replaced by `rover auth whoami` - consider switching over.",
         ));
 
-        LegacyWhoami {
-            profile: self.profile.clone(),
+        let identity = LegacyWhoami {
+            profile: profile.clone(),
             insecure_unmask_key: self.insecure_unmask_key,
         }
-        .run(&client_config, stderr)
-        .await
+        .identity(&client_config, stderr)
+        .await?;
+
+        Ok(RoverOutput::ConfigWhoAmIOutput {
+            api_key: identity.api_key,
+            graph_id: identity.graph_id,
+            graph_title: identity.graph_title,
+            key_type: identity.key_type,
+            origin: identity.origin,
+            user_id: identity.user_id,
+        })
     }
+}
+
+/// The result of a successful [`LegacyWhoami::identity`] lookup: the fields both `rover config
+/// whoami` and `rover auth whoami`'s legacy-credential branch render. `rover config whoami`
+/// must not gain a grant-type field of its own (PRD `rover-431` §2.3/§6.1), which is exactly
+/// why this stays a plain data bundle rather than a `RoverOutput`/`CliOutput` itself: each
+/// caller decides its own output shape (and, for `rover auth whoami`, its own `grant_type` -
+/// derived from the `CredentialOrigin` it already has in hand from dispatching here, not from
+/// this struct).
+pub(crate) struct LegacyIdentity {
+    pub(crate) api_key: String,
+    pub(crate) graph_id: Option<String>,
+    pub(crate) graph_title: Option<String>,
+    pub(crate) key_type: String,
+    pub(crate) origin: String,
+    pub(crate) user_id: Option<String>,
 }
 
 /// Looks up the identity of a legacy API key (from an env var or a
@@ -61,11 +83,11 @@ pub(crate) struct LegacyWhoami {
 }
 
 impl LegacyWhoami {
-    pub(crate) async fn run(
+    pub(crate) async fn identity(
         &self,
         client_config: &StudioClientConfig,
         stderr: &impl Print,
-    ) -> RoverResult<RoverOutput> {
+    ) -> RoverResult<LegacyIdentity> {
         let client = client_config.get_authenticated_client(&self.profile)?;
         stderr.print(&StyledText::plain(
             "Checking identity of your API key against the registry.",
@@ -87,10 +109,9 @@ impl LegacyWhoami {
             )));
         }
 
-        let credential =
-            config::Profile::get_credential(&self.profile.profile_name, &client_config.config)?;
+        let credential = config::Profile::new(&self.profile.profile_name, &client_config.config)
+            .get_credential()?;
 
-        #[cfg(feature = "oauth")]
         if !matches!(
             credential.origin,
             CredentialOrigin::OauthAuthorizationPkce(_) | CredentialOrigin::OauthClientCredentials
@@ -100,7 +121,7 @@ impl LegacyWhoami {
             ));
         }
 
-        Ok(RoverOutput::ConfigWhoAmIOutput {
+        Ok(LegacyIdentity {
             api_key: self.get_maybe_masked_api_key(&credential),
             graph_id: self.get_graph_id(&identity),
             graph_title: self.get_graph_title(&identity),
@@ -111,15 +132,32 @@ impl LegacyWhoami {
     }
 
     const fn is_valid_actor_type(&self, identity: &RegistryIdentity) -> bool {
-        matches!(identity.key_actor_type, Actor::USER | Actor::GRAPH)
+        matches!(
+            identity.key_actor_type,
+            Actor::USER | Actor::GRAPH | Actor::SERVICE_ACCOUNT
+        )
     }
 
     fn get_origin(&self, client: &StudioClient) -> String {
         match client.get_credential_origin() {
-            CredentialOrigin::ConfigFile(path) => format!("--profile {}", path),
-            CredentialOrigin::OauthAuthorizationPkce(path) => format!("--profile {} (OAuth)", path),
-            CredentialOrigin::EnvVar => format!("${}", RoverEnvKey::Key),
-            CredentialOrigin::OauthClientCredentials => format!("${}", RoverEnvKey::ClientId),
+            StudioCredentialOrigin::Stored(CredentialOrigin::ConfigFile(path)) => {
+                format!("--profile {}", path)
+            }
+            StudioCredentialOrigin::Stored(CredentialOrigin::OauthAuthorizationPkce(path)) => {
+                format!("--profile {} (OAuth)", path)
+            }
+            StudioCredentialOrigin::Stored(CredentialOrigin::EnvVar) => {
+                format!("${}", RoverEnvKey::Key)
+            }
+            StudioCredentialOrigin::Stored(CredentialOrigin::OauthClientCredentials) => {
+                format!("${}", RoverEnvKey::ClientId)
+            }
+            StudioCredentialOrigin::External(ExternalTokenOrigin::Option) => {
+                "--access-token-file".to_owned()
+            }
+            StudioCredentialOrigin::External(ExternalTokenOrigin::Environment) => {
+                "$APOLLO_ACCESS_TOKEN_FILE".to_owned()
+            }
         }
     }
 
@@ -147,7 +185,7 @@ impl LegacyWhoami {
 
     fn get_user_id(&self, identity: &RegistryIdentity) -> Option<String> {
         match identity.key_actor_type {
-            Actor::USER => Some(identity.id.clone()),
+            Actor::USER | Actor::SERVICE_ACCOUNT => Some(identity.id.clone()),
             _ => None,
         }
     }
@@ -156,11 +194,13 @@ impl LegacyWhoami {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::options::ProfileSelection;
 
     pub fn get_legacy_whoami(unmasked_key: bool) -> LegacyWhoami {
         LegacyWhoami {
             profile: ProfileOpt {
                 profile_name: "default".to_string(),
+                selection: ProfileSelection::Default,
             },
             insecure_unmask_key: unmasked_key,
         }
@@ -171,7 +211,7 @@ mod tests {
             id: "123".to_string(),
             key_actor_type: actor_type,
             graph_title: Some("graph_title".to_string()),
-            credential_origin: CredentialOrigin::EnvVar,
+            credential_origin: CredentialOrigin::EnvVar.into(),
         }
     }
 
@@ -225,10 +265,12 @@ mod tests {
         let legacy_whoami = get_legacy_whoami(false);
         let user_identity = get_identity(Actor::USER);
         let graph_identity = get_identity(Actor::GRAPH);
+        let service_account_identity = get_identity(Actor::SERVICE_ACCOUNT);
         let other_identity = get_identity(Actor::OTHER);
 
         assert!(legacy_whoami.is_valid_actor_type(&user_identity));
         assert!(legacy_whoami.is_valid_actor_type(&graph_identity));
+        assert!(legacy_whoami.is_valid_actor_type(&service_account_identity));
         assert!(!legacy_whoami.is_valid_actor_type(&other_identity));
     }
 
@@ -287,6 +329,7 @@ mod tests {
         let legacy_whoami = get_legacy_whoami(false);
         let user_identity = get_identity(Actor::USER);
         let graph_identity = get_identity(Actor::GRAPH);
+        let service_account_identity = get_identity(Actor::SERVICE_ACCOUNT);
         let other_identity = get_identity(Actor::OTHER);
 
         assert_eq!(
@@ -294,6 +337,10 @@ mod tests {
             Some(user_identity.id)
         );
         assert_eq!(legacy_whoami.get_user_id(&graph_identity), None);
+        assert_eq!(
+            legacy_whoami.get_user_id(&service_account_identity),
+            Some(service_account_identity.id)
+        );
         assert_eq!(legacy_whoami.get_user_id(&other_identity), None);
     }
 }

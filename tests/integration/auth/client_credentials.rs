@@ -4,17 +4,7 @@ use insta::assert_json_snapshot;
 use serde_json::{Value, json};
 use speculoos::prelude::*;
 
-fn whoami_response() -> Value {
-    json!({
-        "data": {
-            "me": {
-                "__typename": "User",
-                "id": "a-user-id",
-                "asActor": { "type": "USER" }
-            }
-        }
-    })
-}
+use super::whoami_response;
 
 /// End-to-end check that `APOLLO_CLIENT_ID`/`APOLLO_CLIENT_SECRET` are exchanged
 /// for an access token via the OAuth token endpoint, and that the resulting token
@@ -79,7 +69,7 @@ fn client_credentials_are_exchanged_and_used_as_the_api_key() {
         ))
         .is_true();
 
-    // The snapshot pins the masked `api_key` to "exch**************oken" - proof
+    // The snapshot pins the masked `api_key` to "exch********oken" - proof
     // the *exchanged token*, not the client secret, became the credential - and
     // `origin` to "$APOLLO_CLIENT_ID", distinguishing it from a literal `APOLLO_KEY`
     // (see `CredentialOrigin::OauthClientCredentials`).

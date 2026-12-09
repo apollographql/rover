@@ -2,14 +2,13 @@ use std::path::PathBuf;
 
 use anyhow::anyhow;
 use clap::Parser;
-use serde::Serialize;
 
 use crate::{
-    RoverOutput, RoverResult, composition::supergraph::binary::SupergraphBinary,
-    utils::effect::exec::TokioCommand,
+    RoverOutput, RoverResult, command::connector::output::ConnectorListOutput,
+    composition::supergraph::binary::SupergraphBinary, utils::effect::exec::TokioCommand,
 };
 
-#[derive(Debug, Parser, Clone, Serialize)]
+#[derive(Debug, Parser, Clone)]
 pub struct ListConnector {
     /// The path to the schema file containing the connector.
     ///
@@ -35,6 +34,10 @@ impl ListConnector {
                 camino::Utf8PathBuf::from_path_buf(schema_path).unwrap_or_default(),
             )
             .await?;
-        Ok(result)
+        Ok(RoverOutput::CliOutput(Box::new(ConnectorListOutput {
+            output: result,
+            // The only plugin a connector subcommand resolves (FR57).
+            plugins: vec![supergraph_binary.provenance().clone()],
+        })))
     }
 }

@@ -4,6 +4,7 @@ use apollo_federation_types::config::FederationVersion;
 use buildstructor::Builder;
 use camino::Utf8PathBuf;
 use futures::stream::BoxStream;
+use rover_print::{print::Print, style::StyledText};
 use rover_std::{errln, infoln, warnln};
 use tap::TapFallible;
 use tokio::sync::mpsc::UnboundedSender;
@@ -12,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 
 use crate::{
+    command::install::{Plugin, PluginProvenance},
     composition::{
         CompositionError,
         CompositionError::ResolvingSubgraphsError,
@@ -34,6 +36,13 @@ use crate::{
         },
     },
     config::SupergraphConfigYaml,
+    federation::reject_federation_one,
+    plugin::{
+        error::RequestOrigin,
+        layering::LayeredDeclarations,
+        precedence::{ManifestOverridden, PluginRequest, RequestSource},
+        version::PluginName,
+    },
     subtask::SubtaskHandleStream,
     utils::effect::{exec::ExecCommand, install::InstallBinary, write_file::WriteFile},
 };
@@ -113,6 +122,9 @@ pub struct CompositionWatcher<ExecC, WriteF> {
     initial_supergraph_config: FullyResolvedSupergraphConfig,
     initial_resolution_errors: BTreeMap<String, ResolveSubgraphError>,
     federation_updater_config: Option<FederationUpdaterConfig>,
+    /// The manifests' declarations, so that a `federation_version` added to
+    /// `supergraph.yaml` mid-session that overrides one can say so (FR30).
+    manifest_declarations: Option<LayeredDeclarations>,
     supergraph_binary: Result<SupergraphBinary, InstallSupergraphError>,
     exec_command: ExecC,
     write_file: WriteF,
@@ -168,11 +180,12 @@ where
                 }
                 (false, _) => {
                     let _ = sender
-                        .send(CompositionEvent::Error(ResolvingSubgraphsError(
-                            ResolveSupergraphConfigError::ResolveSubgraphs(
+                        .send(CompositionEvent::Error(ResolvingSubgraphsError {
+                            source: ResolveSupergraphConfigError::ResolveSubgraphs(
                                 self.initial_resolution_errors.clone(),
                             ),
-                        )))
+                            provenance: self.resolved_provenance(),
+                        }))
                         .tap_err(|err| error!("{:?}", err));
                 }
                 (true, false) => {}
@@ -200,16 +213,39 @@ where
                         },
                         Federation(fed_version) => {
                             if let Some(federation_updater_config) = self.federation_updater_config.clone() {
+                                if let Err(err) = reject_federation_one(&fed_version) {
+                                    let _ = sender.send(CompositionEvent::Error(err.into())).tap_err(|err| error!("{:?}", err));
+                                    continue;
+                                }
+                                let config_path = supergraph_config.origin_path().clone();
+                                if let Some(declarations) = &self.manifest_declarations {
+                                    ManifestOverridden::process().warn_once(
+                                        &rover_print::print::stderr::default(),
+                                        &PluginRequest {
+                                            plugin: PluginName::Supergraph,
+                                            request: Plugin::Supergraph(fed_version.clone()).request(),
+                                            source: RequestSource::SupergraphConfig(config_path),
+                                        },
+                                        declarations,
+                                    );
+                                }
                                 info!("Attempting to change supergraph version to {:?}", fed_version);
-                                infoln!("Attempting to change supergraph version to {}", fed_version.get_exact().unwrap());
+                                infoln!("Attempting to change supergraph version to {}", fed_version);
                                 let install_res =
                                     InstallSupergraph::new(fed_version, federation_updater_config.studio_client_config.clone())
-                                        .install(None, federation_updater_config.elv2_licence_accepter, federation_updater_config.skip_update)
+                                        .requested_by(Some(RequestOrigin::SupergraphConfig(supergraph_config.origin_path().clone())))
+                                        .install(federation_updater_config.override_install_path.clone(), federation_updater_config.elv2_licence_accepter, federation_updater_config.skip_update)
                                         .await;
                                 match install_res {
                                     Ok(supergraph_binary) => {
                                         tracing::info!("Supergraph version changed to {:?}", supergraph_binary.version());
                                         infoln!("Supergraph version changed to {}", supergraph_binary.version().to_string());
+                                        // A changed version is, by construction, new information worth
+                                        // reprinting (FR56) — this arm only runs when the version actually
+                                        // changed.
+                                        rover_print::print::stderr::default().print(&StyledText::plain(
+                                            supergraph_binary.provenance().to_string(),
+                                        ));
                                         self.supergraph_binary = Ok(supergraph_binary)
                                     }
                                     Err(err) => {
@@ -272,6 +308,16 @@ where
     ExecC: 'static + ExecCommand + Send + Sync,
     WriteF: 'static + Send + Sync + WriteFile,
 {
+    /// The plugin this session currently has, if it has one. A session that has
+    /// not resolved one reports no plugin (FR57); one that has says so on every
+    /// error, matching the FR54 line it has already printed.
+    fn resolved_provenance(&self) -> Option<Box<PluginProvenance>> {
+        self.supergraph_binary
+            .as_ref()
+            .ok()
+            .map(|binary| binary.provenance().boxed())
+    }
+
     async fn setup_temporary_supergraph_yaml(
         &self,
         supergraph_config: &FullyResolvedSupergraphConfig,
@@ -285,7 +331,10 @@ where
             Err(err) => {
                 errln!("Failed to serialize supergraph config into yaml");
                 error!("{:?}", err);
-                return Err(CompositionError::SerdeYaml(err));
+                return Err(CompositionError::SerdeYaml {
+                    source: err,
+                    provenance: self.resolved_provenance(),
+                });
             }
         };
 
@@ -300,6 +349,7 @@ where
             Err(CompositionError::WriteFile {
                 path: target_file.clone(),
                 error: Box::new(err),
+                provenance: self.resolved_provenance(),
             })
         } else {
             Ok(())
@@ -337,6 +387,7 @@ mod tests {
         StreamExt,
         stream::{BoxStream, once},
     };
+    use houston::Config;
     use mockall::predicate;
     use rstest::rstest;
     use semver::Version;
@@ -346,8 +397,9 @@ mod tests {
 
     use super::{CompositionInputEvent, CompositionWatcher};
     use crate::{
+        command::install::{PluginLevel, PluginProvenance, PluginSource},
         composition::{
-            CompositionSubgraphAdded,
+            CompositionError, CompositionSubgraphAdded, FederationUpdaterConfig,
             events::CompositionEvent,
             supergraph::{
                 binary::SupergraphBinary, config::full::FullyResolvedSupergraphConfig,
@@ -359,11 +411,23 @@ mod tests {
                 subgraphs::{SubgraphEvent, SubgraphSchemaChanged},
             },
         },
+        options::LicenseAccepter,
         subtask::{Subtask, SubtaskRunStream},
-        utils::effect::{
-            exec::MockExecCommand, read_file::MockReadFile, write_file::MockWriteFile,
+        utils::{
+            client::{ClientBuilder, ClientTimeout, StudioClientConfig},
+            effect::{exec::MockExecCommand, read_file::MockReadFile, write_file::MockWriteFile},
         },
     };
+
+    fn test_provenance() -> PluginProvenance {
+        PluginProvenance::new(
+            "supergraph",
+            Version::from_str("2.8.0").unwrap(),
+            PluginSource::Installed,
+            PluginLevel::Global,
+            Utf8PathBuf::from_str("some/binary").unwrap(),
+        )
+    }
 
     #[rstest]
     #[case::success(false, serde_json::to_string(&default_composition_json()).unwrap())]
@@ -388,6 +452,7 @@ mod tests {
         let supergraph_binary = SupergraphBinary::builder()
             .version(supergraph_version)
             .exe(Utf8PathBuf::from_str("some/binary").unwrap())
+            .provenance(test_provenance())
             .build();
 
         let subgraph_name = "subgraph-name".to_string();
@@ -512,6 +577,7 @@ mod tests {
         let supergraph_binary = SupergraphBinary::builder()
             .version(supergraph_version)
             .exe(Utf8PathBuf::from_str("some/binary").unwrap())
+            .provenance(test_provenance())
             .build();
 
         let composition_output = serde_json::to_string(&default_composition_json()).unwrap();
@@ -580,6 +646,84 @@ mod tests {
         assert_that!(started).is_equal_to(1);
         assert_that!(success).is_equal_to(1);
         assert_that!(error).is_equal_to(0);
+
+        cancellation_token.cancel();
+        Ok(())
+    }
+
+    #[traced_test]
+    #[tokio::test]
+    async fn test_runcomposition_rejects_federation_one_change() -> Result<()> {
+        use crate::composition::watchers::composition::CompositionInputEvent::Federation;
+
+        let temp_dir = assert_fs::TempDir::new()?;
+        let temp_dir_path = Utf8PathBuf::from_path_buf(temp_dir.to_path_buf()).unwrap();
+
+        let federation_version = Version::from_str("2.8.0").unwrap();
+        let subgraphs = FullyResolvedSupergraphConfig::builder()
+            .subgraphs(BTreeMap::new())
+            .federation_version(FederationVersion::ExactFedTwo(federation_version.clone()))
+            .build();
+        let supergraph_version = SupergraphVersion::new(federation_version.clone());
+        let supergraph_binary = SupergraphBinary::builder()
+            .version(supergraph_version)
+            .exe(Utf8PathBuf::from_str("some/binary").unwrap())
+            .provenance(test_provenance())
+            .build();
+
+        // `reject_federation_one` must short-circuit before any of this is reached.
+        let mut mock_exec = MockExecCommand::new();
+        mock_exec.expect_exec_command().times(0);
+
+        let mut mock_write_file = MockWriteFile::new();
+        mock_write_file.expect_write_file().times(0);
+
+        let studio_client_config = StudioClientConfig::new(
+            None,
+            Config {
+                home: Utf8PathBuf::from_path_buf(assert_fs::TempDir::new()?.to_path_buf()).unwrap(),
+                override_api_key: None,
+                override_client_credentials_token: None,
+            },
+            false,
+            ClientBuilder::default(),
+            ClientTimeout::default(),
+        );
+        let federation_updater_config = FederationUpdaterConfig {
+            studio_client_config,
+            elv2_licence_accepter: LicenseAccepter {
+                elv2_license_accepted: Some(true),
+            },
+            skip_update: false,
+            override_install_path: None,
+        };
+
+        let composition_handler = CompositionWatcher::builder()
+            .initial_supergraph_config(subgraphs)
+            .supergraph_binary(Ok(supergraph_binary))
+            .exec_command(mock_exec)
+            .write_file(mock_write_file)
+            .temp_dir(temp_dir_path)
+            .compose_on_initialisation(false)
+            .federation_updater_config(federation_updater_config)
+            .build();
+
+        let federation_version_change_event: BoxStream<CompositionInputEvent> =
+            once(async { Federation(FederationVersion::LatestFedOne) }).boxed();
+        let (mut composition_messages, composition_subtask) = Subtask::new(composition_handler);
+        let cancellation_token = CancellationToken::new();
+        composition_subtask.run(
+            federation_version_change_event,
+            Some(cancellation_token.clone()),
+        );
+
+        let next_message = composition_messages.next().await;
+        assert_that!(next_message).is_some().matches(|event| {
+            matches!(
+                event,
+                CompositionEvent::Error(CompositionError::FederationOneUnsupported(_))
+            )
+        });
 
         cancellation_token.cancel();
         Ok(())

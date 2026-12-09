@@ -31,6 +31,7 @@ use crate::{
     command::dev::router::watchers::file::FileWatcher,
     composition::{CompositionError, events::CompositionEvent},
     options::{DEFAULT_PROFILE, LicenseAccepter, ProfileOpt},
+    plugin::error::RequestOrigin,
     subtask::{Subtask, SubtaskRunStream, SubtaskRunUnit},
     utils::{
         client::StudioClientConfig,
@@ -40,8 +41,14 @@ use crate::{
             read_file::ReadFile,
             write_file::{WriteFile, WriteFileRequest},
         },
+        lifecycle,
     },
 };
+
+struct AuthEnv {
+    env: HashMap<String, String>,
+    credential_warning_emitted: bool,
+}
 
 pub struct RunRouter<S> {
     pub(crate) state: S,
@@ -59,12 +66,14 @@ impl RunRouter<state::Install> {
     pub async fn install(
         self,
         router_version: RouterVersion,
+        origin: Option<RequestOrigin>,
         studio_client_config: StudioClientConfig,
         override_install_path: Option<Utf8PathBuf>,
         elv2_license_accepter: LicenseAccepter,
         skip_update: bool,
     ) -> Result<RunRouter<state::LoadLocalConfig>, InstallRouterError> {
-        let install_binary = InstallRouter::new(router_version, studio_client_config);
+        let install_binary =
+            InstallRouter::new(router_version, studio_client_config).requested_by(origin);
         let binary = install_binary
             .install(override_install_path, elv2_license_accepter, skip_update)
             .await?;
@@ -158,6 +167,8 @@ impl RunRouter<state::Run> {
         api_key_override: Option<String>,
         log_level: Option<Level>,
         supergraph_output: Option<Utf8PathBuf>,
+        license: Option<Utf8PathBuf>,
+        graph_ref_setting: Option<String>,
     ) -> Result<RunRouter<state::Watch>, RunRouterBinaryError>
     where
         Spawn: Service<ExecCommandConfig, Response = Child> + Send + Clone + 'static,
@@ -211,7 +222,21 @@ impl RunRouter<state::Run> {
                 err: Box::new(err),
             })?;
 
-        let env = self.auth_env(profile, home_override, api_key_override);
+        let AuthEnv {
+            env,
+            credential_warning_emitted,
+        } = self.auth_env(
+            profile,
+            home_override,
+            api_key_override,
+            graph_ref_setting.clone(),
+        );
+        self.notify_if_credential_free(
+            graph_ref_setting.is_some(),
+            &license,
+            credential_warning_emitted,
+        );
+
         let listen_address = *self.state.config.address();
         let run_router_binary = RunRouterBinary::builder()
             .router_binary(self.state.binary.clone())
@@ -220,7 +245,9 @@ impl RunRouter<state::Run> {
             .env(env.clone())
             .and_log_level(log_level)
             .listen_address(listen_address)
+            .and_license(license)
             .spawn(spawn)
+            .children(lifecycle::Children::global())
             .build();
 
         let (router_logs, run_router_binary_subtask): (
@@ -245,13 +272,44 @@ impl RunRouter<state::Run> {
         })
     }
 
+    /// Per Rover-428 spec FR8/FR9: prints only when there are truly no usable credentials (an API key and a
+    /// graph ref) from any source, no offline license, and no other credential-related warning has
+    /// already covered the same gap.
+    fn notify_if_credential_free(
+        &self,
+        graph_ref_from_setting: bool,
+        license: &Option<Utf8PathBuf>,
+        already_warned: bool,
+    ) {
+        if license.is_none()
+            && !self.has_usable_graph_ref(graph_ref_from_setting)
+            && !already_warned
+        {
+            infoln!(
+                "Running without GraphOS credentials. GraphOS Router Enterprise features and @connect are disabled. Pass --graph-ref, set APOLLO_KEY/APOLLO_GRAPH_REF, or pass --license to enable them."
+            );
+        }
+    }
+
+    /// A graph ref reaches the spawned router because `--graph-ref` resolved a
+    /// `RemoteRouterConfig`, or because `APOLLO_GRAPH_REF` resolved to a real value from either
+    /// the environment or the active profile (FR6/FR90): the router process inherits Rover's
+    /// environment (see `router::binary`'s use of `Command::envs`, which never calls
+    /// `env_clear`), so a real env var reaches the router on its own, while a profile-resolved
+    /// value needs `auth_env` to insert it explicitly (see below).
+    const fn has_usable_graph_ref(&self, graph_ref_from_setting: bool) -> bool {
+        self.state.remote_config.is_some() || graph_ref_from_setting
+    }
+
     fn auth_env(
         &self,
         profile: ProfileOpt,
         home_override: Option<String>,
         api_key_override: Option<String>,
-    ) -> HashMap<String, String> {
+        graph_ref_setting: Option<String>,
+    ) -> AuthEnv {
         let mut env = HashMap::from_iter([("APOLLO_ROVER".to_string(), "true".to_string())]);
+        let mut credential_warning_emitted = false;
 
         // We set the APOLLO_KEY here, but it might be overridden by RemoteRouterConfig. That
         // struct takes the who_am_i service, gets an identity, and checks whether the
@@ -268,9 +326,19 @@ impl RunRouter<state::Run> {
                 );
             }
             None => {
-                match Config::new(home_override.as_ref(), api_key_override)
-                    .and_then(|config| Profile::get_credential(&profile.profile_name, &config))
-                {
+                // `--graph-ref` didn't resolve a `RemoteRouterConfig`, so
+                // nothing has set `APOLLO_GRAPH_REF` in `env` yet. A real
+                // env var already reaches the spawned router through plain
+                // inheritance (`router::binary`'s use of `Command::envs`
+                // never calls `env_clear`) - but a profile-resolved value
+                // was never a real env var for that inheritance to catch
+                // (FR90), so it needs inserting explicitly here.
+                if let Some(graph_ref) = graph_ref_setting {
+                    env.insert("APOLLO_GRAPH_REF".to_string(), graph_ref);
+                }
+                match Config::new(home_override.as_ref(), api_key_override).and_then(|config| {
+                    Profile::new(&profile.profile_name, &config).get_credential()
+                }) {
                     Ok(credential) => {
                         env.insert("APOLLO_KEY".to_string(), credential.api_key);
                     }
@@ -280,13 +348,17 @@ impl RunRouter<state::Run> {
                                 "Could not retrieve APOLLO_KEY for profile {}.\n{}\nContinuing to load router without an APOLLO_KEY",
                                 profile.profile_name,
                                 err
-                            )
+                            );
+                            credential_warning_emitted = true;
                         }
                     }
                 };
             }
         }
-        env
+        AuthEnv {
+            env,
+            credential_warning_emitted,
+        }
     }
 
     async fn wait_for_healthy_router(
@@ -407,7 +479,10 @@ impl RunRouter<state::Watch> {
                 }
                 CompositionEvent::Error(err) => {
                     tracing::error!("Composition error {:?}", err);
-                    errln!("Error occurred when composing supergraph\n{}", err);
+                    errln!(
+                        "Error occurred when composing supergraph\n{}",
+                        rover_std::format_error_chain(&err)
+                    );
                     None
                 }
                 CompositionEvent::Success(success) => Some(RouterUpdateEvent::SchemaChanged {
@@ -536,5 +611,89 @@ mod state {
         #[allow(unused)]
         pub hot_reload_schema_path: Utf8PathBuf,
         pub env: HashMap<String, String>,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use camino::Utf8PathBuf;
+    use semver::Version;
+
+    use super::{RouterAddress, RunRouter, RunRouterConfig, state};
+    use crate::{
+        command::{
+            dev::router::binary::RouterBinary,
+            install::{PluginLevel, PluginProvenance, PluginSource},
+        },
+        utils::effect::read_file::FsReadFile,
+    };
+
+    async fn test_run_router() -> RunRouter<state::Run> {
+        let config = RunRouterConfig::default()
+            .with_address(RouterAddress::default())
+            .with_config(&FsReadFile::default(), None)
+            .await
+            .expect("building a default router config with no file to read should not fail");
+        RunRouter {
+            state: state::Run {
+                binary: RouterBinary::new(
+                    Utf8PathBuf::from("/fake/path"),
+                    PluginProvenance::new(
+                        "router",
+                        Version::parse("1.0.0").unwrap(),
+                        PluginSource::Installed,
+                        PluginLevel::Global,
+                        Utf8PathBuf::from("/fake/path"),
+                    ),
+                ),
+                config,
+                config_path: None,
+                remote_config: None,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn graph_ref_reaches_router_via_ambient_env_without_the_flag() {
+        // A bare APOLLO_GRAPH_REF env var (no --graph-ref flag, so no RemoteRouterConfig) still
+        // reaches the router via inherited environment -- it must count as a usable graph ref.
+        let run_router = test_run_router().await;
+        assert!(run_router.has_usable_graph_ref(true));
+    }
+
+    #[tokio::test]
+    async fn no_usable_graph_ref_when_neither_source_is_present() {
+        let run_router = test_run_router().await;
+        assert!(!run_router.has_usable_graph_ref(false));
+    }
+
+    // FR90: a profile-resolved graph ref is never a real env var, so
+    // without `--graph-ref` resolving a `RemoteRouterConfig`,
+    // `auth_env` must insert it into the router's own env map explicitly
+    // rather than relying on ambient inheritance to carry it.
+    #[tokio::test]
+    async fn a_resolved_graph_ref_is_inserted_into_the_router_env_without_a_remote_config() {
+        let run_router = test_run_router().await;
+
+        let auth_env = run_router.auth_env(
+            crate::options::ProfileOpt::default(),
+            None,
+            None,
+            Some("my-graph@staging".to_string()),
+        );
+
+        assert_eq!(
+            auth_env.env.get("APOLLO_GRAPH_REF"),
+            Some(&"my-graph@staging".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn no_graph_ref_setting_means_nothing_is_inserted_into_the_router_env() {
+        let run_router = test_run_router().await;
+
+        let auth_env = run_router.auth_env(crate::options::ProfileOpt::default(), None, None, None);
+
+        assert_eq!(auth_env.env.get("APOLLO_GRAPH_REF"), None);
     }
 }

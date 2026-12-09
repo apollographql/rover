@@ -1,8 +1,8 @@
 use std::fmt::Debug;
 
 use oauth2::{
-    AccessToken, AuthUrl, ClientId, CsrfToken, EndpointNotSet, EndpointSet, PkceCodeChallenge,
-    RedirectUrl, RefreshToken, Scope, TokenResponse, TokenUrl, basic::BasicClient,
+    AuthUrl, ClientId, CsrfToken, EndpointNotSet, EndpointSet, PkceCodeChallenge, RedirectUrl,
+    Scope, TokenResponse, TokenUrl, basic::BasicClient,
 };
 use redirect::server::{RedirectServerAwait, RedirectServerBind, RedirectServerError};
 use rover_http::Body;
@@ -14,7 +14,7 @@ use rover_print::{
 use tower::Service;
 use url::Url;
 
-use crate::OauthHttpClient;
+use crate::{OauthHttpClient, oauth2::OauthTokens};
 
 /// OAuth redirect server for handling the PKCE callback.
 pub mod redirect;
@@ -22,52 +22,7 @@ pub mod redirect;
 type AuthorizationFlowClient =
     BasicClient<EndpointSet, EndpointNotSet, EndpointNotSet, EndpointNotSet, EndpointSet>;
 
-/// Tokens returned after a successful PKCE authorization code exchange.
-#[derive(Debug)]
-pub struct AuthorizationFlowResponse {
-    /// The issued access token.
-    pub access_token: AccessToken,
-    /// A refresh token, if the server issued one.
-    pub refresh_token: Option<RefreshToken>,
-    /// Lifetime of the access token.
-    pub expires_in: Option<std::time::Duration>,
-}
-
-impl PartialEq for AuthorizationFlowResponse {
-    fn eq(&self, other: &Self) -> bool {
-        self.access_token.secret() == other.access_token.secret()
-            && self.expires_in == other.expires_in
-            && self
-                .refresh_token
-                .as_ref()
-                .map(|refresh_token| refresh_token.secret())
-                == other
-                    .refresh_token
-                    .as_ref()
-                    .map(|refresh_token| refresh_token.secret())
-    }
-}
-
-mod state {
-    use oauth2::{AuthorizationCode, PkceCodeVerifier};
-    use url::Url;
-
-    use super::AuthorizationFlowClient;
-
-    #[derive(Debug)]
-    pub struct AuthorizationFlowInit {
-        pub client_id: String,
-        pub auth_url: Url,
-        pub token_url: Url,
-    }
-
-    #[derive(Debug)]
-    pub struct AuthorizationFlowWithCode {
-        pub code: AuthorizationCode,
-        pub pkce_verifier: PkceCodeVerifier,
-        pub client: AuthorizationFlowClient,
-    }
-}
+mod state;
 
 /// Errors from the PKCE authorization flow.
 #[derive(thiserror::Error, Debug)]
@@ -79,8 +34,8 @@ pub enum AuthorizationFlowError {
     #[error("Failed to parse the redirect server URL: {}", .0)]
     RedirectUrl(url::ParseError),
     /// The token endpoint rejected the authorization code.
-    #[error("Failed to exchange access code: {}", .0)]
-    AccessCodeExchange(Box<dyn std::error::Error>),
+    #[error("Failed to exchange access code")]
+    AccessCodeExchange(#[source] Box<dyn std::error::Error>),
 }
 
 /// State machine for the OAuth2 PKCE authorization code flow.
@@ -144,9 +99,7 @@ impl AuthorizationFlow<state::AuthorizationFlowInit> {
         // so nothing about this depends on browser-launch behavior at all.
         stderr.print(&StyledText::new(
             Style::Info,
-            format!(
-                "Opening your browser to authenticate. If it doesn't open automatically, visit this URL: {auth_url}"
-            ),
+            announcement(open_auth_url.opens_browser(), &auth_url),
         ));
         if let Err(err) = open_auth_url.open_url(&auth_url) {
             tracing::error!("Failed to open URL automatically: {}", err);
@@ -162,12 +115,23 @@ impl AuthorizationFlow<state::AuthorizationFlowInit> {
     }
 }
 
+/// What to tell the user about `auth_url`: that a browser is opening only when one is.
+fn announcement(opens_browser: bool, auth_url: &Url) -> String {
+    if opens_browser {
+        format!(
+            "Opening your browser to authenticate. If it doesn't open automatically, visit this URL: {auth_url}"
+        )
+    } else {
+        format!("Visit this URL to authenticate: {auth_url}")
+    }
+}
+
 impl AuthorizationFlow<state::AuthorizationFlowWithCode> {
     /// Exchanges the authorization code for tokens via the token endpoint.
     pub async fn exchange_code<S, B>(
         self,
         http_service: S,
-    ) -> Result<AuthorizationFlowResponse, AuthorizationFlowError>
+    ) -> Result<OauthTokens, AuthorizationFlowError>
     where
         S: Service<http::Request<B>, Response = http::Response<B>> + Send + 'static,
         S::Error: std::error::Error + From<B::Error> + 'static,
@@ -188,7 +152,7 @@ impl AuthorizationFlow<state::AuthorizationFlowWithCode> {
         let access_token = resp.access_token().clone();
         let refresh_token = resp.refresh_token().cloned();
         let expires_in = resp.expires_in();
-        Ok(AuthorizationFlowResponse {
+        Ok(OauthTokens {
             access_token,
             refresh_token,
             expires_in,
@@ -198,6 +162,20 @@ impl AuthorizationFlow<state::AuthorizationFlowWithCode> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_announcement_claims_a_browser_only_when_one_opens() {
+        let url = Url::parse("https://auth.example.com/authorize?state=abc").unwrap();
+
+        assert_eq!(
+            super::announcement(true, &url),
+            "Opening your browser to authenticate. If it doesn't open automatically, visit this URL: https://auth.example.com/authorize?state=abc"
+        );
+        assert_eq!(
+            super::announcement(false, &url),
+            "Visit this URL to authenticate: https://auth.example.com/authorize?state=abc"
+        );
+    }
+
     use std::{
         net::{IpAddr, Ipv4Addr, SocketAddr},
         time::Duration,
@@ -213,9 +191,12 @@ mod tests {
     use speculoos::prelude::*;
     use url::Url;
 
-    use crate::oauth2::authorization_flow::{
-        AuthorizationFlow, AuthorizationFlowResponse,
-        redirect::server::{MockRedirectServerAwait, MockRedirectServerBind},
+    use crate::oauth2::{
+        OauthTokens,
+        authorization_flow::{
+            AuthorizationFlow,
+            redirect::server::{MockRedirectServerAwait, MockRedirectServerBind},
+        },
     };
 
     #[fixture]
@@ -281,6 +262,7 @@ mod tests {
             }
         });
         let expected_auth_url = auth_url.clone();
+        mock_open_auth_url.expect_opens_browser().return_const(true);
         mock_open_auth_url
             .expect_open_url()
             .times(1)
@@ -322,13 +304,11 @@ mod tests {
         let result = next.exchange_code(http_service).await;
         let access_token: AccessToken = serde_json::from_str("\"access_token\"").unwrap();
         let refresh_token: RefreshToken = serde_json::from_str("\"refresh_token\"").unwrap();
-        assert_that!(result)
-            .is_ok()
-            .is_equal_to(AuthorizationFlowResponse {
-                access_token,
-                refresh_token: Some(refresh_token),
-                expires_in: None,
-            })
+        assert_that!(result).is_ok().is_equal_to(OauthTokens {
+            access_token,
+            refresh_token: Some(refresh_token),
+            expires_in: None,
+        })
     }
 
     #[rstest]
@@ -372,6 +352,7 @@ mod tests {
                 Ok(mock_redirect_server_await)
             }
         });
+        mock_open_auth_url.expect_opens_browser().return_const(true);
         mock_open_auth_url
             .expect_open_url()
             .times(1)

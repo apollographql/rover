@@ -15,7 +15,9 @@
 use std::{collections::BTreeMap, io::IsTerminal};
 
 use anyhow::Context;
-use apollo_federation_types::config::{ConfigError, SchemaSource, SubgraphConfig};
+use apollo_federation_types::config::{
+    ConfigError, FederationVersion, SchemaSource, SubgraphConfig,
+};
 use camino::Utf8PathBuf;
 use clap::{CommandFactory, error::ErrorKind as ClapErrorKind};
 use dialoguer::Input;
@@ -39,6 +41,7 @@ use crate::{
     RoverError,
     cli::Rover,
     config::SupergraphConfigYaml,
+    federation::{FederationOneUnsupported, is_federation_one_exact_pin},
     utils::{effect::read_stdin::ReadStdin, expansion::expand, parsers::FileDescriptorType},
 };
 
@@ -137,11 +140,14 @@ pub enum LoadSupergraphConfigError {
     #[error("Failed to read file descriptor. Error: {0}")]
     ReadFileDescriptor(RoverError),
     /// Occurs when a supergraph cannot be deserialised, ready for expansion
-    #[error("Failed to deserialise the supergraph config. Error: {0}")]
+    #[error("Failed to deserialise the supergraph config")]
     DeserializationError(#[from] serde_yaml::Error),
     /// Occurs when a supergraph cannot be expanded correctly
     #[error("Failed to expand supergraph config. Error: {0}")]
     ExpansionError(RoverError),
+    /// Occurs when the config pins an exact Federation 1 version that no longer parses at all
+    #[error(transparent)]
+    FederationOneUnsupported(#[from] FederationOneUnsupported),
 }
 
 impl SupergraphConfigResolver<state::LoadSupergraphConfig> {
@@ -202,9 +208,20 @@ impl SupergraphConfigResolver<state::LoadSupergraphConfig> {
             .map_err(LoadSupergraphConfigError::ReadFileDescriptor)?;
         let yaml_contents = expand(serde_yaml::from_str(&contents)?)
             .map_err(LoadSupergraphConfigError::ExpansionError)?;
-        match serde_yaml::from_value(yaml_contents) {
+        match serde_yaml::from_value(yaml_contents.clone()) {
             Ok(supergraph_config) => Ok(supergraph_config),
             Err(err) => {
+                // A pin like `=1.0.0` is not a version `FederationVersion` can parse, so it
+                // lands here with the rest of the file ignored, and the composition quietly
+                // proceeds on Federation 2. It is refused instead, as every other
+                // Federation 1 pin is.
+                if let Some(pin) = yaml_contents
+                    .get("federation_version")
+                    .and_then(serde_yaml::Value::as_str)
+                    && is_federation_one_exact_pin(pin)
+                {
+                    return Err(FederationOneUnsupported.into());
+                }
                 warn!("Could not initially parse supergraph config: {}", err);
                 warn!("Proceeding with empty supergraph config");
                 Ok(SupergraphConfigYaml::default())
@@ -282,7 +299,7 @@ pub enum ResolveSupergraphConfigError {
     /// of the subgraphs described in the supergraph config
     #[error(
         "Unable to resolve subgraphs.\n{}",
-        ::itertools::join(.0.iter().map(|(n, e)| format!("{n}: {e}")), "\n")
+        ::itertools::join(.0.iter().map(|(n, e)| format!("{n}: {}", ::rover_std::format_error_chain(e))), "\n")
     )]
     ResolveSubgraphs(BTreeMap<String, ResolveSubgraphError>),
     /// Occurs when the user-selected `FederationVersion` is within Federation 1 boundaries, but the
@@ -305,6 +322,14 @@ impl SupergraphConfigResolver<state::ResolveSubgraphs> {
     /// file is hot-reloaded.
     pub const fn remote_subgraphs(&self) -> &BTreeMap<String, SubgraphConfig> {
         &self.state.remote_subgraphs
+    }
+
+    /// Returns the target [`FederationVersion`] selected by the user (via the CLI flag or a
+    /// `supergraph.yaml`'s `federation_version` key), independent of subgraph resolution.
+    pub fn target_federation_version(&self) -> Option<FederationVersion> {
+        self.state
+            .federation_version_resolver
+            .target_federation_version()
     }
 
     /// Fully resolves the subgraph configurations in the supergraph config file to their SDLs
@@ -482,12 +507,8 @@ mod tests {
 
     use anyhow::Result;
     use apollo_federation_types::config::{FederationVersion, SchemaSource, SubgraphConfig};
-    use assert_fs::{
-        TempDir,
-        prelude::{FileTouch, FileWriteStr, PathChild},
-    };
+    use assert_fs::TempDir;
     use camino::Utf8PathBuf;
-    use mockall::predicate;
     use rover_client::RoverClientError;
     use rstest::rstest;
     use semver::Version;
@@ -496,7 +517,8 @@ mod tests {
     use tower_test::mock::Handle;
 
     use super::{
-        DefaultSubgraphDefinition, MockPrompt, SupergraphConfigResolver,
+        DefaultSubgraphDefinition, LoadSupergraphConfigError, MockPrompt,
+        ResolveSupergraphConfigError, SupergraphConfigResolver,
         fetch_remote_subgraph::{
             FetchRemoteSubgraphError, FetchRemoteSubgraphFactory, FetchRemoteSubgraphRequest,
             MakeFetchRemoteSubgraphError, RemoteSubgraph,
@@ -515,11 +537,39 @@ mod tests {
             scenario::*,
         },
         config::SupergraphConfigYaml,
-        utils::{
-            effect::{introspect::MockIntrospectSubgraph, read_stdin::MockReadStdin},
-            parsers::FileDescriptorType,
-        },
+        utils::effect::{introspect::MockIntrospectSubgraph, read_stdin::MockReadStdin},
     };
+
+    #[test]
+    fn deserialization_error_message_excludes_its_cause() {
+        let inner = serde_yaml::from_str::<serde_yaml::Value>("[1, 2").unwrap_err();
+        let cause = inner.to_string();
+        let err = LoadSupergraphConfigError::DeserializationError(inner);
+
+        assert_that!(err.to_string())
+            .is_equal_to("Failed to deserialise the supergraph config".to_string());
+        assert_that!(rover_std::format_error_chain(&err)).is_equal_to(format!(
+            "Failed to deserialise the supergraph config: {cause}"
+        ));
+    }
+
+    /// The map is not a `source`, so nothing downstream walks into these errors — this variant's
+    /// own message is the only place a subgraph's reason can appear.
+    #[test]
+    fn resolve_subgraphs_renders_each_entrys_cause() {
+        let err = ResolveSupergraphConfigError::ResolveSubgraphs(BTreeMap::from([(
+            "products".to_string(),
+            ResolveSubgraphError::IntrospectionError {
+                subgraph_name: "products".to_string(),
+                source: std::sync::Arc::new(Box::from("connection refused")),
+            },
+        )]));
+
+        assert_that!(err.to_string()).is_equal_to(
+            "Unable to resolve subgraphs.\nproducts: Failed to introspect the subgraph \"products\": connection refused"
+                .to_string(),
+        );
+    }
 
     /// Test showing that federation version is selected from the local supergraph config fed version
     /// over remote composition version, or version inferred from resolved SDLs
@@ -994,21 +1044,40 @@ mod tests {
         Ok(())
     }
 
-    fn setup_sdl_subgraph_scenario(
-        sdl_subgraph_scenario: Option<&SdlSubgraphScenario>,
-        local_subgraphs: &mut BTreeMap<String, SubgraphConfig>,
-    ) {
-        // If the sdl subgraph scenario exists, add a SubgraphConfig for it to the supergraph config
-        if let Some(sdl_subgraph_scenario) = sdl_subgraph_scenario {
-            let schema_source = SchemaSource::Sdl {
-                sdl: sdl_subgraph_scenario.sdl.to_string(),
-            };
-            let subgraph_config = SubgraphConfig {
-                routing_url: Some(routing_url()),
-                schema: schema_source,
-            };
-            local_subgraphs.insert("sdl-subgraph".to_string(), subgraph_config);
-        }
+    /// A `federation_version: 1` pin in `supergraph.yaml` alongside a Federation-2 (`@link`-using)
+    /// subgraph makes `fully_resolve_subgraphs` return `FederationVersionMismatch`. Callers (e.g.
+    /// `CompositionPipeline::resolve_federation_version`) must read the user's pin via
+    /// `target_federation_version()` independently, since that pin is otherwise unrecoverable once
+    /// this error is caught and defaulted away.
+    #[tokio::test]
+    async fn test_fully_resolve_subgraphs_errors_on_fed_one_pin_with_fed_two_subgraph() {
+        let (
+            resolver,
+            resolve_introspect_subgraph_factory,
+            fetch_remote_subgraph_factory,
+            local_supergraph_config_path,
+            _tmp,
+        ) = fed_one_pin_with_fed_two_subgraph_resolver().await;
+
+        // The pin survives independently of subgraph resolution.
+        assert_that!(resolver.target_federation_version())
+            .is_equal_to(Some(FederationVersion::LatestFedOne));
+
+        // Subgraph resolution itself detects the mismatch and errors -- this is the failure that
+        // `resolve_federation_version` must not let get swallowed into a Fed 2 default.
+        let result = resolver
+            .fully_resolve_subgraphs(
+                resolve_introspect_subgraph_factory,
+                fetch_remote_subgraph_factory,
+                &local_supergraph_config_path,
+            )
+            .await;
+        assert_that!(result).is_err().matches(|err| {
+            matches!(
+                err,
+                ResolveSupergraphConfigError::FederationVersionMismatch(_)
+            )
+        });
     }
 
     fn setup_remote_subgraph_scenario(
@@ -1085,37 +1154,6 @@ mod tests {
             fetch_remote_subgraphs_handle.allow(0);
             fetch_remote_subgraph_handle.allow(0);
         }
-    }
-
-    fn setup_file_descriptor(
-        load_supergraph_config_from_file: bool,
-        local_supergraph_config_dir: &TempDir,
-        local_supergraph_config_str: &str,
-        mock_read_stdin: &mut MockReadStdin,
-    ) -> Result<FileDescriptorType> {
-        let file_descriptor_type = if load_supergraph_config_from_file {
-            // if we should be loading the supergraph config from a file, set up the temp files to do so
-            let local_supergraph_config_file = local_supergraph_config_dir.child("supergraph.yaml");
-            local_supergraph_config_file.touch()?;
-            local_supergraph_config_file.write_str(local_supergraph_config_str)?;
-            let path =
-                Utf8PathBuf::from_path_buf(local_supergraph_config_file.path().to_path_buf())
-                    .unwrap();
-            mock_read_stdin.expect_read_stdin().times(0);
-            FileDescriptorType::File(path)
-        } else {
-            // otherwise, mock read_stdin to provide the string back
-            mock_read_stdin
-                .expect_read_stdin()
-                .times(1)
-                .with(predicate::eq("supergraph config"))
-                .returning({
-                    let local_supergraph_config_str = local_supergraph_config_str.to_string();
-                    move |_| Ok(local_supergraph_config_str.to_string())
-                });
-            FileDescriptorType::Stdin
-        };
-        Ok(file_descriptor_type)
     }
 
     #[rstest]

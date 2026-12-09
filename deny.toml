@@ -37,6 +37,22 @@ ignore = [
     # surface, so this is no security risk to us. Remove once `pwd-grp` migrates
     # to `pastey` upstream.
     "RUSTSEC-2024-0436",
+    # `unsafe-libyaml`, a dependency of `serde_yaml` (itself deprecated), is unmaintained
+    # (RUSTSEC-2024-0449). `serde_yaml` is used both directly by Rover and via
+    # `apollo-configuration`, so we can't drop it on our own. This is an unmaintained notice, not a
+    # known vulnerability. Remove once Rover and `apollo-configuration` move to a maintained YAML
+    # library.
+    "RUSTSEC-2024-0449",
+    # `chrono` is unmaintained (RUSTSEC-2026-0543). Rover uses it directly, and `oauth2` (via
+    # `rover-auth`) depends on it unconditionally with `chrono` types in its public API, so we can't
+    # drop it until `oauth2` migrates (https://github.com/ramosbugs/oauth2-rs/issues/351).
+    # Remove once `chrono` is out of the dependency tree.
+    "RUSTSEC-2026-0543",
+    # `humantime` is unmaintained (RUSTSEC-2026-0542) as a consequence of the `chrono` deprecation
+    # above. It comes in via `humantime-serde` from `apollo-configuration`, `subgraph-mock`, and
+    # `trycmd`.
+    # Remove once those dependencies drop `humantime-serde`.
+    "RUSTSEC-2026-0542",
 ]
 
 # This section is considered when running `cargo deny check licenses`
@@ -53,13 +69,13 @@ allow = [
     "0BSD",
     "BSD-2-Clause",
     "BSD-3-Clause",
+    "BSL-1.0",
     "CC0-1.0",
     "CDLA-Permissive-2.0",
     "ISC",
     "MIT",
     "MIT-0",
     "MPL-2.0",
-    "OpenSSL",
     "Unicode-3.0",
     "Zlib"
 ]
@@ -77,6 +93,12 @@ name = "apollo-language-server"
 version = "*"
 expression = "Elastic-2.0"
 license-files = [{ path = "LICENSE.md", hash = 0x5fc4a573 }]
+
+[[licenses.clarify]]
+name = "jsonpath-rust"
+version = "0.3.5"
+expression = "MIT"
+license-files = [{ path = "LICENSE", hash = 0xcb90f5db }]
 
 [[licenses.exceptions]]
 name = "apollo-language-server"

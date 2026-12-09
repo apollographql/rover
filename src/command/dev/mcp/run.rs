@@ -13,10 +13,12 @@ use super::{
 use crate::{
     command::{dev::router::config::RouterAddress, install::McpServerVersion},
     options::LicenseAccepter,
+    plugin::error::RequestOrigin,
     subtask::{Subtask, SubtaskRunUnit},
     utils::{
         client::StudioClientConfig,
         effect::{exec::ExecCommandConfig, install::InstallBinary},
+        lifecycle,
     },
 };
 
@@ -36,12 +38,14 @@ impl RunMcpServer<state::Install> {
     pub async fn install(
         self,
         mcp_server_version: McpServerVersion,
+        origin: Option<RequestOrigin>,
         studio_client_config: StudioClientConfig,
         override_install_path: Option<Utf8PathBuf>,
         elv2_license_accepter: LicenseAccepter,
         skip_update: bool,
     ) -> Result<RunMcpServer<state::Run>, InstallMcpServerError> {
-        let install_binary = InstallMcpServer::new(mcp_server_version, studio_client_config);
+        let install_binary =
+            InstallMcpServer::new(mcp_server_version, studio_client_config).requested_by(origin);
         let binary = install_binary
             .install(override_install_path, elv2_license_accepter, skip_update)
             .await?;
@@ -74,6 +78,7 @@ impl RunMcpServer<state::Run> {
             .and_router_url_path(router_url_path)
             .and_mcp_config_path(mcp_config_path)
             .env(env)
+            .children(lifecycle::Children::global())
             .build();
 
         let (mcp_server_logs, run_mcp_server_binary_subtask): (

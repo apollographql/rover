@@ -5,19 +5,19 @@ use clap::Parser;
 pub use generate::Generate;
 pub use publish::Publish;
 use rover_print::print::Print;
-use serde::Serialize;
 
 use crate::{
-    RoverOutput, RoverResult, command::persisted_queries, utils::client::StudioClientConfig,
+    RoverOutput, RoverResult, command::persisted_queries, options::ProfileOpt,
+    utils::client::StudioClientConfig,
 };
 
-#[derive(Debug, Serialize, Parser)]
+#[derive(Debug, Parser)]
 pub struct PersistedQueries {
     #[clap(subcommand)]
     command: Command,
 }
 
-#[derive(Debug, Serialize, Parser)]
+#[derive(Debug, Parser)]
 pub enum Command {
     /// Generate a persisted query manifest from GraphQL operation files
     Generate(persisted_queries::Generate),
@@ -33,13 +33,17 @@ impl PersistedQueries {
     pub async fn run<P: Print>(
         &self,
         client_config: Option<StudioClientConfig>,
+        profile: &ProfileOpt,
         stderr: &P,
     ) -> RoverResult<RoverOutput> {
         match &self.command {
             Command::Generate(command) => command.run(stderr).await,
             Command::Publish(command) => {
                 command
-                    .run(client_config.expect("publish requires client config"))
+                    .run(
+                        client_config.expect("publish requires client config"),
+                        profile,
+                    )
                     .await
             }
         }

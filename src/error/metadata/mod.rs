@@ -6,7 +6,11 @@ use rover_client::{EndpointKind, RoverClientError};
 use serde::Serialize;
 pub use suggestion::RoverErrorSuggestion;
 
-use crate::{options::JsonVersion, utils::env::RoverEnvKey};
+use crate::{
+    options::{JsonVersion, ProjectSettingsError, SettingValueError},
+    plugin,
+    utils::env::RoverEnvKey,
+};
 
 mod code;
 mod suggestion;
@@ -35,6 +39,59 @@ pub struct RoverErrorMetadata {
 /// and creating `Suggestion`s and `Code`s where applicable
 impl From<&mut anyhow::Error> for RoverErrorMetadata {
     fn from(error: &mut anyhow::Error) -> Self {
+        // External authentication is checked first so its code survives any wrapping. Neither a
+        // plugin failure nor a Federation 1 error can carry one, so the order between them and
+        // this check doesn't change any code.
+        let external_code =
+            crate::utils::external_auth::external_auth_failure(error).map(RoverErrorCode::from);
+        if let Some(code) = external_code {
+            return RoverErrorMetadata {
+                code: Some(code),
+                ..Default::default()
+            };
+        }
+        // A plugin failure is the most specific explanation an error can have,
+        // so it decides the code even when a caller has wrapped it.
+        if let Some(plugin_failure) = plugin::error::find_in_chain(error) {
+            return RoverErrorMetadata {
+                json_version: JsonVersion::default(),
+                suggestions: vec![RoverErrorSuggestion::Plugin(plugin_failure.next_step())],
+                code: Some(plugin_failure.code()),
+                skip_printing_cause: false,
+            };
+        }
+
+        if crate::federation::is_federation_one_unsupported(error) {
+            return RoverErrorMetadata {
+                json_version: JsonVersion::default(),
+                suggestions: vec![],
+                code: Some(RoverErrorCode::E064),
+                skip_printing_cause: false,
+            };
+        }
+
+        // A batch install's summary carries the first failure's code, so a
+        // script matching `error.code` sees a plugin failure's own code.
+        if let Some(batch) = error.downcast_ref::<crate::command::plugin::BatchInstallFailure>() {
+            return RoverErrorMetadata {
+                json_version: JsonVersion::default(),
+                suggestions: vec![],
+                code: batch.code(),
+                skip_printing_cause: true,
+            };
+        }
+
+        if let Some(revoke_error) =
+            error.downcast_ref::<crate::command::auth::grants::revoke::error::GrantsRevokeError>()
+        {
+            return RoverErrorMetadata {
+                json_version: JsonVersion::default(),
+                suggestions: vec![],
+                code: revoke_error.code(),
+                skip_printing_cause: false,
+            };
+        }
+
         let mut skip_printing_cause = false;
         if let Some(rover_client_error) = error.downcast_ref::<RoverClientError>() {
             let (suggestion, code) = match rover_client_error {
@@ -118,7 +175,8 @@ impl From<&mut anyhow::Error> for RoverErrorMetadata {
                         (None, Some(RoverErrorCode::E004))
                     }
                 }
-                RoverClientError::MalformedResponse { null_field: _ } => (
+                RoverClientError::MalformedResponse { null_field: _ }
+                | RoverClientError::LaunchNotFound { .. } => (
                     Some(RoverErrorSuggestion::SubmitIssue),
                     Some(RoverErrorCode::E005),
                 ),
@@ -165,10 +223,18 @@ impl From<&mut anyhow::Error> for RoverErrorMetadata {
                 RoverClientError::CheckWorkflowFailure {
                     graph_ref: _,
                     check_response: _,
+                }
+                | RoverClientError::PublishCheckFailure {
+                    graph_ref: _,
+                    check_response: _,
                 } => (
                     Some(RoverErrorSuggestion::FixCheckFailures),
                     Some(RoverErrorCode::E043),
                 ),
+                RoverClientError::PublishLaunchFailure {
+                    graph_ref: _,
+                    publish_response: _,
+                } => (None, Some(RoverErrorCode::E047)),
                 RoverClientError::LintFailures { lint_response: _ } => (
                     Some(RoverErrorSuggestion::FixLintFailure),
                     Some(RoverErrorCode::E042),
@@ -281,6 +347,13 @@ impl From<&mut anyhow::Error> for RoverErrorMetadata {
                     Some(RoverErrorSuggestion::ViewCheckResultInStudio { url: url.clone() }),
                     None,
                 ),
+                RoverClientError::PreviewTimeoutError { .. }
+                | RoverClientError::PreviewResultUnavailable { .. } => (None, None),
+                RoverClientError::LaunchTimeoutError { url }
+                | RoverClientError::PublishLaunchTimeout { url, .. } => (
+                    Some(RoverErrorSuggestion::IncreaseChecksTimeout { url: url.clone() }),
+                    Some(RoverErrorCode::E065),
+                ),
                 RoverClientError::RequestTooLarge { .. } => (
                     Some(RoverErrorSuggestion::Adhoc(
                         "For schema checks and publishes, this usually means the schema exceeds the maximum size GraphOS accepts. Try reducing the schema's size, and if you believe this is in error, contact Apollo support.".to_string(),
@@ -332,8 +405,38 @@ impl From<&mut anyhow::Error> for RoverErrorMetadata {
                 RoverClientError::OrganizationIDNotFound { .. } => {
                     (Some(RoverErrorSuggestion::CheckGraphNameAndAuth), None)
                 }
+                // FR73: one permission-denied code across the spec, whichever action was refused.
+                // Each message already names the exact requirement - no generic suggestion adds
+                // anything here.
+                RoverClientError::PairPermissionDenied { .. }
+                | RoverClientError::GrantPermissionDenied { .. } => {
+                    (None, Some(RoverErrorCode::E053))
+                }
+                // The message already names the organization; `data.keys` (rendered by
+                // `RoverError::print()`/`get_internal_data_json()`, not this metadata) carries
+                // the best-effort recovery.
+                RoverClientError::PairListFailure { .. } => (None, Some(RoverErrorCode::E056)),
+                // The message already names the ID and organization, and that it's rotate-only -
+                // no generic suggestion adds anything here either.
+                RoverClientError::PairNotFound { .. } => (None, Some(RoverErrorCode::E057)),
+                // A usage-adjacent failure (FR23 leaves the actual bound to the Platform API,
+                // but a value this large overflows `chrono` itself before any request is made)
+                // - not spec-required to have its own stable code, and the message is already
+                // self-explanatory.
+                RoverClientError::GracePeriodTooLarge { .. } => (None, None),
+                // The message says why; the suggestion gives the only workaround there is.
+                RoverClientError::PairCannotBeRenamed { .. } => (
+                    Some(RoverErrorSuggestion::Adhoc(
+                        "To give a pair a different name, create a new pair with `rover api-key \
+                        create <ORGANIZATION_ID> client-credentials <NAME>` and delete this one."
+                            .to_string(),
+                    )),
+                    Some(RoverErrorCode::E059),
+                ),
                 RoverClientError::ServiceReady(_) => (None, None),
                 RoverClientError::Service { .. } => (None, None),
+                // Reported by the external-authentication check at the top of this function.
+                RoverClientError::ExternalAuth(_) => (None, None),
                 RoverClientError::InvalidTimestamp(_) => (None, None),
                 RoverClientError::ApiKeyNotFound { .. } => (None, None),
                 RoverClientError::GraphCreationError { .. } => (None, None),
@@ -405,6 +508,7 @@ impl From<&mut anyhow::Error> for RoverErrorMetadata {
                     Some(RoverErrorSuggestion::SubmitIssue),
                     Some(RoverErrorCode::E022),
                 ),
+                HoustonProblem::NoCredential(_) => (None, Some(RoverErrorCode::E055)),
                 HoustonProblem::CorruptedProfile(profile_name) => (
                     Some(RoverErrorSuggestion::RecreateConfig(
                         profile_name.to_string(),
@@ -442,22 +546,64 @@ impl From<&mut anyhow::Error> for RoverErrorMetadata {
             };
         }
 
+        // FR86: a stored setting's value failing its type's syntactic check
+        // gets its own stable code - the message itself (from
+        // `SettingValueError`'s `Display`, or the fuller wrapping in
+        // `Rover::validate_profile_value` or `validate_project_value`) already
+        // names a concrete way to correct it, so no separate suggestion is
+        // added here. `skip_printing_cause: true` because both preserve
+        // `SettingValueError` via `anyhow::Error::context`, whose
+        // own `Display` is already folded into that context message - without
+        // this, the read path would print the same reason twice (once in the
+        // context message, once again as `anyhow`'s "Caused by:" tail).
+        if error.downcast_ref::<SettingValueError>().is_some() {
+            return RoverErrorMetadata {
+                json_version: JsonVersion::default(),
+                suggestions: vec![],
+                code: Some(RoverErrorCode::E054),
+                skip_printing_cause: true,
+            };
+        }
+
+        // FR86: a credential in the project file and a setting spelled both
+        // ways there each get their own stable code. Both messages already say
+        // exactly what to remove, so no suggestion is added.
+        if let Some(project_settings_error) = error.downcast_ref::<ProjectSettingsError>() {
+            let code = match project_settings_error {
+                ProjectSettingsError::Credential { .. } => RoverErrorCode::E060,
+                ProjectSettingsError::SpelledBothWays { .. } => RoverErrorCode::E061,
+            };
+            return RoverErrorMetadata {
+                json_version: JsonVersion::default(),
+                suggestions: vec![],
+                code: Some(code),
+                skip_printing_cause,
+            };
+        }
+
         #[cfg(feature = "composition-js")]
         {
             use crate::composition::CompositionError;
             if let Some(composition_error) = error.downcast_ref::<CompositionError>() {
-                let (suggestion, code) = match composition_error {
-                    CompositionError::Build { source, .. } => (
-                        Some(RoverErrorSuggestion::FixCompositionErrors {
+                let (suggestions, code) = match composition_error {
+                    CompositionError::Build {
+                        source,
+                        maybe_federation_one,
+                        ..
+                    } => {
+                        let mut suggestions = vec![RoverErrorSuggestion::FixCompositionErrors {
                             num_subgraphs: source.len(),
-                        }),
-                        Some(RoverErrorCode::E029),
-                    ),
-                    _ => (None, None),
+                        }];
+                        if *maybe_federation_one {
+                            suggestions.push(RoverErrorSuggestion::MigrateToFederationTwo);
+                        }
+                        (suggestions, Some(RoverErrorCode::E029))
+                    }
+                    _ => (Vec::new(), None),
                 };
                 return RoverErrorMetadata {
                     json_version: JsonVersion::default(),
-                    suggestions: suggestion.into_iter().collect(),
+                    suggestions,
                     code,
                     skip_printing_cause,
                 };
@@ -465,5 +611,37 @@ impl From<&mut anyhow::Error> for RoverErrorMetadata {
         }
 
         RoverErrorMetadata::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rover_client::RoverClientError;
+    use speculoos::prelude::*;
+
+    use crate::{RoverError, RoverErrorCode};
+
+    #[test]
+    fn a_launch_that_outlasts_the_wait_has_its_own_code_and_message() {
+        let error = RoverError::new(RoverClientError::LaunchTimeoutError { url: None });
+
+        assert_that!(error.code()).is_equal_to(Some(RoverErrorCode::E065));
+        assert_that!(error.message())
+            .is_equal_to("Timed out waiting for the launch to complete.".to_string());
+    }
+
+    /// The publish commands' timeout carries the publish response, but is the same E065.
+    #[test]
+    fn a_publish_that_outlasts_the_launch_wait_is_e065_and_keeps_its_response() {
+        let publish_response = serde_json::json!({ "api_schema_hash": "123456" });
+        let error = RoverError::new(RoverClientError::PublishLaunchTimeout {
+            url: None,
+            publish_response: publish_response.clone(),
+        });
+
+        assert_that!(error.code()).is_equal_to(Some(RoverErrorCode::E065));
+        assert_that!(error.message())
+            .is_equal_to("Timed out waiting for the launch to complete.".to_string());
+        assert_that!(error.get_internal_data_json()).is_equal_to(publish_response);
     }
 }

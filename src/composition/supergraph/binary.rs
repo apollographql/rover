@@ -15,24 +15,16 @@ use tap::TapFallible;
 
 use super::version::SupergraphVersion;
 use crate::{
-    RoverOutput,
-    command::connector::run::RunConnectorOutput,
+    command::{connector::run::RunConnectorOutput, install::PluginProvenance},
     composition::{CompositionError, CompositionSuccess},
     utils::effect::exec::{ExecCommand, ExecCommandConfig, ExecCommandOutput},
 };
-
-impl From<std::io::Error> for CompositionError {
-    fn from(error: std::io::Error) -> Self {
-        CompositionError::Binary {
-            error: error.to_string(),
-        }
-    }
-}
 
 #[derive(Builder, Debug, Clone, derive_getters::Getters)]
 pub struct SupergraphBinary {
     exe: Utf8PathBuf,
     version: SupergraphVersion,
+    provenance: PluginProvenance,
 }
 
 impl SupergraphBinary {
@@ -55,6 +47,7 @@ impl SupergraphBinary {
             .tap_err(|err| tracing::error!("{:?}", err))
             .map_err(|err| CompositionError::Binary {
                 error: format!("{err:?}"),
+                provenance: self.provenance.boxed(),
             })?;
 
         let exit_code = output.status.code();
@@ -63,12 +56,13 @@ impl SupergraphBinary {
                 exit_code,
                 stdout: String::from_utf8(output.stdout).unwrap(),
                 stderr: String::from_utf8(output.stderr).unwrap(),
+                provenance: self.provenance.boxed(),
             });
         }
 
         let output = std::str::from_utf8(&output.stdout)
             .map_err(|err| CompositionError::InvalidOutput {
-                binary: self.exe.clone(),
+                provenance: self.provenance.boxed(),
                 error: format!("{err:?}"),
             })?
             .to_string();
@@ -84,7 +78,7 @@ impl SupergraphBinary {
     ) -> Result<Result<BuildOutput, BuildErrors>, CompositionError> {
         if output.trim().is_empty() {
             return Err(CompositionError::EmptyOutput {
-                binary: self.exe.clone(),
+                provenance: self.provenance.boxed(),
             });
         }
 
@@ -92,7 +86,7 @@ impl SupergraphBinary {
         // well-formed composition. This doesn't necessarily mean we don't have build errors, but
         // we handle those below
         serde_json::from_str::<BuildResult>(output).map_err(|err| CompositionError::InvalidOutput {
-            binary: self.exe.clone(),
+            provenance: self.provenance.boxed(),
             error: format!("{err:?}"),
         })
     }
@@ -115,6 +109,10 @@ impl SupergraphBinary {
             .map_err(|build_errors| CompositionError::Build {
                 source: build_errors,
                 federation_version,
+                provenance: self.provenance.boxed(),
+                // The binary only sees the resolved config, not how the version was chosen, so
+                // the pipeline that ran it fills this in.
+                maybe_federation_one: false,
             })
     }
 
@@ -127,7 +125,7 @@ impl SupergraphBinary {
             .clone()
             .try_into()
             .map_err(|err| CompositionError::InvalidInput {
-                binary: self.exe.clone(),
+                provenance: self.provenance.boxed(),
                 error: format!("{err:?}"),
             })
     }
@@ -138,7 +136,7 @@ impl SupergraphBinary {
         schema_path: PathBuf,
         connector_id: String,
         variables: String,
-    ) -> Result<RoverOutput, BinaryError> {
+    ) -> Result<RunConnectorOutput, BinaryError> {
         let args = vec![
             "run-connector".to_string(),
             "--schema".to_string(),
@@ -155,15 +153,15 @@ impl SupergraphBinary {
             .output(ExecCommandOutput::builder().stdout(Stdio::piped()).build())
             .build();
 
-        let output = self.execute(exec_impl, config).await?;
+        let output = self.execute(exec_impl, config, &[0, 1]).await?;
 
         let output: RunConnectorOutput =
             serde_json::from_str(&output).map_err(|err| BinaryError::InvalidOutput {
-                binary: self.exe.clone(),
+                provenance: self.provenance.boxed(),
                 error: format!("{err:?}"),
             })?;
 
-        Ok(RoverOutput::ConnectorRunResponse { output })
+        Ok(output)
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -177,7 +175,7 @@ impl SupergraphBinary {
         output_file: Option<Utf8PathBuf>,
         verbose: bool,
         quiet: bool,
-    ) -> Result<RoverOutput, BinaryError> {
+    ) -> Result<String, BinaryError> {
         let mut args = vec!["test-connectors".to_string()];
 
         if no_fail {
@@ -224,9 +222,13 @@ impl SupergraphBinary {
             .should_spawn(true)
             .build();
 
-        let output = self.execute(exec_impl, config).await?;
+        // `test-connectors` documents exit 1 as "test failed" (see the
+        // Apollo-Connectors-CLI README), so unlike the other subcommands we
+        // must not whitelist it here: a failing suite has to surface as an
+        // error, or `--format json` would report success on a failed run.
+        let output = self.execute(exec_impl, config, &[0]).await?;
 
-        Ok(RoverOutput::ConnectorTestResponse { output })
+        Ok(output)
     }
 
     #[cfg(target_os = "macos")]
@@ -238,7 +240,7 @@ impl SupergraphBinary {
         output_dir: Option<Utf8PathBuf>,
         verbose: bool,
         quiet: bool,
-    ) -> Result<RoverOutput, BinaryError> {
+    ) -> Result<String, BinaryError> {
         let mut args = vec!["generate-connector-schema".to_string()];
 
         if let Some(name) = name {
@@ -275,16 +277,16 @@ impl SupergraphBinary {
             )
             .build();
 
-        let output = self.execute(exec_impl, config).await?;
+        let output = self.execute(exec_impl, config, &[0, 1]).await?;
 
-        Ok(RoverOutput::ConnectorTestResponse { output })
+        Ok(output)
     }
 
     pub async fn list_connector(
         &self,
         exec_impl: &impl ExecCommand,
         schema_path: Utf8PathBuf,
-    ) -> Result<RoverOutput, BinaryError> {
+    ) -> Result<String, BinaryError> {
         let mut args = vec!["list-connectors".to_string()];
 
         args.push("--schema".to_string());
@@ -301,16 +303,13 @@ impl SupergraphBinary {
             )
             .build();
 
-        let output = self.execute(exec_impl, config).await?;
+        let output = self.execute(exec_impl, config, &[0, 1]).await?;
 
-        Ok(RoverOutput::ConnectorTestResponse { output })
+        Ok(output)
     }
 
     #[cfg(target_os = "macos")]
-    pub async fn analyze_clean(
-        &self,
-        exec_impl: &impl ExecCommand,
-    ) -> Result<RoverOutput, BinaryError> {
+    pub async fn analyze_clean(&self, exec_impl: &impl ExecCommand) -> Result<String, BinaryError> {
         let mut args = vec!["analyze-for-connector".to_string()];
 
         args.push("clean".to_string());
@@ -326,9 +325,9 @@ impl SupergraphBinary {
             )
             .build();
 
-        let output = self.execute(exec_impl, config).await?;
+        let output = self.execute(exec_impl, config, &[0, 1]).await?;
 
-        Ok(RoverOutput::ConnectorTestResponse { output })
+        Ok(output)
     }
 
     #[cfg(target_os = "macos")]
@@ -336,7 +335,7 @@ impl SupergraphBinary {
         &self,
         exec_impl: &impl ExecCommand,
         port: Option<u16>,
-    ) -> Result<RoverOutput, BinaryError> {
+    ) -> Result<String, BinaryError> {
         let mut args = vec!["analyze-for-connector".to_string()];
 
         args.push("interactive".to_string());
@@ -359,9 +358,9 @@ impl SupergraphBinary {
             .should_spawn(true)
             .build();
 
-        let output = self.execute(exec_impl, config).await?;
+        let output = self.execute(exec_impl, config, &[0, 1]).await?;
 
-        Ok(RoverOutput::ConnectorTestResponse { output })
+        Ok(output)
     }
 
     #[cfg(target_os = "macos")]
@@ -377,7 +376,7 @@ impl SupergraphBinary {
         analysis_dir: Option<Utf8PathBuf>,
         quiet: bool,
         verbose: bool,
-    ) -> Result<RoverOutput, BinaryError> {
+    ) -> Result<String, BinaryError> {
         let mut args = vec!["analyze-for-connector".to_string()];
 
         args.push("curl".to_string());
@@ -428,9 +427,9 @@ impl SupergraphBinary {
             )
             .build();
 
-        let output = self.execute(exec_impl, config).await?;
+        let output = self.execute(exec_impl, config, &[0, 1]).await?;
 
-        Ok(RoverOutput::ConnectorTestResponse { output })
+        Ok(output)
     }
 
     pub(crate) async fn load_spec_for_file(
@@ -445,6 +444,7 @@ impl SupergraphBinary {
             return Err(BinaryError::UnsupportedVersion {
                 minimum: minimum_version,
                 current: current_version.clone(),
+                provenance: self.provenance.boxed(),
             });
         }
 
@@ -464,15 +464,15 @@ impl SupergraphBinary {
             )
             .build();
 
-        let output = self.execute(exec_impl, config).await?;
+        let output = self.execute(exec_impl, config, &[0, 1]).await?;
         let parsed: serde_json::Value =
             serde_json::from_str(&output).map_err(|err| BinaryError::InvalidOutput {
-                binary: self.exe.clone(),
+                provenance: self.provenance.boxed(),
                 error: format!("{err:?}"),
             })?;
         let diff = parsed.get("diff").and_then(|d| d.as_str()).ok_or_else(|| {
             BinaryError::InvalidOutput {
-                binary: self.exe.clone(),
+                provenance: self.provenance.boxed(),
                 error: "Missing 'diff' field in output".to_string(),
             }
         })?;
@@ -483,20 +483,21 @@ impl SupergraphBinary {
         &self,
         exec_impl: &impl ExecCommand,
         config: ExecCommandConfig,
+        allowed_exit_codes: &[i32],
     ) -> Result<String, BinaryError> {
         let output = exec_impl
             .exec_command(config)
             .await
             .tap_err(|err| tracing::error!("{:?}", err))
             .map_err(|err| BinaryError::Run {
-                binary: self.exe.clone(),
+                provenance: self.provenance.boxed(),
                 error: format!("{err:?}"),
             })?;
 
         let exit_code = output.status.code();
-        if exit_code != Some(0) && exit_code != Some(1) {
+        if !exit_code.is_some_and(|code| allowed_exit_codes.contains(&code)) {
             return Err(BinaryError::Exit {
-                binary: self.exe.clone(),
+                provenance: self.provenance.boxed(),
                 exit_code,
                 stdout: String::from_utf8(output.stdout).unwrap(),
                 stderr: String::from_utf8(output.stderr).unwrap(),
@@ -505,7 +506,7 @@ impl SupergraphBinary {
 
         let output = std::str::from_utf8(&output.stdout)
             .map_err(|err| BinaryError::InvalidOutput {
-                binary: self.exe.clone(),
+                provenance: self.provenance.boxed(),
                 error: format!("{err:?}"),
             })?
             .to_string();
@@ -515,19 +516,25 @@ impl SupergraphBinary {
 
 #[derive(thiserror::Error, Debug)]
 pub enum BinaryError {
-    #[error("Failed to run `{binary}`")]
-    Run { binary: Utf8PathBuf, error: String },
+    #[error("Failed to run `{}`", .provenance.path)]
+    Run {
+        provenance: Box<PluginProvenance>,
+        error: String,
+    },
 
-    #[error("`{binary}` exited with errors.\nStdout: {}\nStderr: {}", .stdout, .stderr)]
+    #[error("`{}` exited with errors.\nStdout: {}\nStderr: {}", .provenance.path, .stdout, .stderr)]
     Exit {
-        binary: Utf8PathBuf,
+        provenance: Box<PluginProvenance>,
         exit_code: Option<i32>,
         stdout: String,
         stderr: String,
     },
 
-    #[error("Failed to parse output of `{binary}`\n{error}")]
-    InvalidOutput { binary: Utf8PathBuf, error: String },
+    #[error("Failed to parse output of `{}`\n{error}", .provenance.path)]
+    InvalidOutput {
+        provenance: Box<PluginProvenance>,
+        error: String,
+    },
 
     #[error(
         "This command requires at least version {minimum} of the supergraph binary, but the current version is {current}.\
@@ -536,7 +543,22 @@ pub enum BinaryError {
     UnsupportedVersion {
         minimum: Version,
         current: SupergraphVersion,
+        provenance: Box<PluginProvenance>,
     },
+}
+
+impl BinaryError {
+    /// The plugin this error came from. Every variant is raised by the binary
+    /// itself, so a failed `rover connector` run reports the plugin it used
+    /// under `data` just as a successful one does (FR57).
+    pub fn provenance(&self) -> &PluginProvenance {
+        match self {
+            BinaryError::Run { provenance, .. }
+            | BinaryError::Exit { provenance, .. }
+            | BinaryError::InvalidOutput { provenance, .. }
+            | BinaryError::UnsupportedVersion { provenance, .. } => provenance,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -555,9 +577,12 @@ mod tests {
     use semver::Version;
     use speculoos::prelude::*;
 
-    use super::{CompositionError, CompositionSuccess, SupergraphBinary};
+    use super::{BinaryError, CompositionError, CompositionSuccess, SupergraphBinary};
     use crate::{
-        command::supergraph::compose::do_compose::SupergraphComposeOpts,
+        command::{
+            install::{PluginLevel, PluginProvenance, PluginSource},
+            supergraph::compose::do_compose::SupergraphComposeOpts,
+        },
         composition::{supergraph::version::SupergraphVersion, test::default_composition_json},
         utils::{
             client::{ClientBuilder, ClientTimeout, StudioClientConfig},
@@ -567,6 +592,16 @@ mod tests {
 
     fn fed_two_nine() -> Version {
         Version::from_str("2.9.0").unwrap()
+    }
+
+    fn test_provenance(exe: &Utf8PathBuf, version: Version) -> PluginProvenance {
+        PluginProvenance::new(
+            "supergraph",
+            version,
+            PluginSource::Installed,
+            PluginLevel::Global,
+            exe.clone(),
+        )
     }
 
     #[fixture]
@@ -612,11 +647,12 @@ mod tests {
     async fn test_compose_success() -> Result<()> {
         let version = fed_two_nine();
         let composition_output = composition_output(version.clone());
-        let supergraph_version = SupergraphVersion::new(version);
+        let supergraph_version = SupergraphVersion::new(version.clone());
         let binary_path = Utf8PathBuf::from_str("/supergraph")?;
         let supergraph_binary = SupergraphBinary::builder()
             .exe(binary_path.clone())
             .version(supergraph_version)
+            .provenance(test_provenance(&binary_path, version))
             .build();
 
         let mut opts = SupergraphComposeOpts::default();
@@ -660,6 +696,7 @@ mod tests {
         let supergraph_binary = SupergraphBinary::builder()
             .exe(binary_path.clone())
             .version(supergraph_version)
+            .provenance(test_provenance(&binary_path, fed_two_nine()))
             .build();
 
         let mut mock_exec = MockExecCommand::new();
@@ -683,10 +720,95 @@ mod tests {
             .await;
 
         match result {
-            Err(CompositionError::EmptyOutput { binary }) => {
-                assert_that!(binary).is_equal_to(binary_path);
+            Err(CompositionError::EmptyOutput { provenance }) => {
+                assert_that!(provenance.path).is_equal_to(binary_path);
             }
             other => panic!("expected CompositionError::EmptyOutput, got {other:?}"),
+        }
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn exit_status(code: i32) -> ExitStatus {
+        use std::os::unix::process::ExitStatusExt;
+        ExitStatus::from_raw(code << 8)
+    }
+
+    #[cfg(windows)]
+    fn exit_status(code: i32) -> ExitStatus {
+        use std::os::windows::process::ExitStatusExt;
+        ExitStatus::from_raw(code as u32)
+    }
+
+    fn supergraph_binary() -> SupergraphBinary {
+        let exe = Utf8PathBuf::from_str("/supergraph").unwrap();
+
+        SupergraphBinary::builder()
+            .exe(exe.clone())
+            .version(SupergraphVersion::new(fed_two_nine()))
+            .provenance(test_provenance(&exe, fed_two_nine()))
+            .build()
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_connector_exit_0_is_success() -> Result<()> {
+        let supergraph_binary = supergraph_binary();
+
+        let mut mock_exec = MockExecCommand::new();
+        mock_exec
+            .expect_exec_command()
+            .times(1)
+            .returning(move |_| {
+                Ok(Output {
+                    status: exit_status(0),
+                    stdout: Vec::default(),
+                    stderr: Vec::default(),
+                })
+            });
+
+        let result = supergraph_binary
+            .test_connector(&mock_exec, None, None, false, None, None, false, false)
+            .await;
+
+        // `test-connectors` inherits stdout, so there is nothing for Rover to
+        // capture and the empty string is the whole result. Asserting it rather
+        // than `is_ok()` is what makes the test notice if that ever stops being
+        // true — which is exactly the case the subcommand's output type opts
+        // into `prints_empty_output` for.
+        assert_that!(result.map_err(|err| err.to_string())).is_equal_to(Ok(String::new()));
+
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_connector_exit_1_is_an_error() -> Result<()> {
+        let supergraph_binary = supergraph_binary();
+
+        let mut mock_exec = MockExecCommand::new();
+        mock_exec
+            .expect_exec_command()
+            .times(1)
+            .returning(move |_| {
+                Ok(Output {
+                    // the runner's documented "tests failed" status
+                    status: exit_status(1),
+                    stdout: Vec::default(),
+                    stderr: Vec::default(),
+                })
+            });
+
+        let result = supergraph_binary
+            .test_connector(&mock_exec, None, None, false, None, None, false, false)
+            .await;
+
+        match result {
+            Err(BinaryError::Exit { exit_code, .. }) => {
+                assert_that!(exit_code).is_equal_to(Some(1));
+            }
+            other => panic!("expected BinaryError::Exit with exit code 1, got {other:?}"),
         }
 
         Ok(())

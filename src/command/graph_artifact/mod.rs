@@ -1,7 +1,6 @@
 use clap::Parser;
-use serde::Serialize;
 
-use crate::{RoverOutput, RoverResult, utils::client::StudioClientConfig};
+use crate::{RoverOutput, RoverResult, options::ProfileOpt, utils::client::StudioClientConfig};
 
 mod fetch;
 mod list_tags;
@@ -9,13 +8,13 @@ mod list_tags_output;
 mod tag;
 mod untag;
 
-#[derive(Debug, Serialize, Parser)]
+#[derive(Debug, Parser)]
 pub struct GraphArtifact {
     #[clap(subcommand)]
     command: Command,
 }
 
-#[derive(Debug, Serialize, Parser)]
+#[derive(Debug, Parser)]
 pub enum Command {
     /// Fetch a graph artifact
     Fetch(fetch::Fetch),
@@ -28,12 +27,16 @@ pub enum Command {
 }
 
 impl GraphArtifact {
-    pub async fn run(&self, client_config: StudioClientConfig) -> RoverResult<RoverOutput> {
+    pub async fn run(
+        &self,
+        client_config: StudioClientConfig,
+        profile: &ProfileOpt,
+    ) -> RoverResult<RoverOutput> {
         match &self.command {
-            Command::Fetch(command) => command.run(client_config).await,
-            Command::ListTags(command) => command.run(client_config).await,
-            Command::Tag(command) => command.run(client_config).await,
-            Command::Untag(command) => command.run(client_config).await,
+            Command::Fetch(command) => command.run(client_config, profile).await,
+            Command::ListTags(command) => command.run(client_config, profile).await,
+            Command::Tag(command) => command.run(client_config, profile).await,
+            Command::Untag(command) => command.run(client_config, profile).await,
         }
     }
 }
