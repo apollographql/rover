@@ -4,6 +4,13 @@ query ConfigWhoAmIQuery {
     ... on Graph {
       title
     }
+    ... on User {
+      name
+      email
+    }
+    ... on ServiceAccount {
+      name
+    }
     id
     asActor {
       type

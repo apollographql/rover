@@ -1,0 +1,17 @@
+---
+source: tests/integration/external_auth.rs
+expression: json
+---
+{
+  "json_version": "1",
+  "data": {
+    "email": "external@example.com",
+    "name": "External Account",
+    "user_id": "external-account",
+    "origin": "APOLLO_ACCESS_TOKEN_FILE",
+    "grant_type": null,
+    "access_token": "[REDACTED]",
+    "success": true
+  },
+  "error": null
+}
