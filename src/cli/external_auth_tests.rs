@@ -162,6 +162,7 @@ async fn external_auth_does_not_activate_on_local_commands(
     assert_that!(result.map_err(|error| error.to_string()))
         .is_ok()
         .is_equal_to(0);
+    assert_that!(rover.command.can_authenticate()).is_false();
 }
 
 #[rstest]
@@ -275,6 +276,64 @@ fn external_auth_selection_preserves_provenance_and_empty_locations(
         }
         None => assert_that!(actual).is_none(),
     }
+}
+
+#[rstest]
+#[case::local(&["config", "list"][..], false)]
+#[case::diagnostic(&["config", "show"][..], false)]
+#[case::login(&["auth", "login"][..], false)]
+#[case::logout(&["auth", "logout"][..], false)]
+#[case::identity(&["auth", "whoami"][..], true)]
+#[case::legacy_identity(&["config", "whoami"][..], true)]
+#[case::graph(&["graph", "fetch", "example@current"][..], true)]
+#[case::introspection(&["graph", "introspect", "http://localhost:1234"][..], false)]
+#[case::subgraph_introspection(&["subgraph", "introspect", "http://localhost:1234"][..], false)]
+#[case::dev(&["dev"][..], true)]
+#[case::supergraph_config(&["supergraph", "config", "schema"][..], false)]
+#[case::persisted_queries_generate(&["persisted-queries", "generate"][..], false)]
+#[case::schema_describe(&["schema", "describe"][..], false)]
+#[case::client_extract(&["client", "extract"][..], false)]
+#[case::install(&["install"][..], false)]
+fn external_auth_warns_only_for_commands_that_can_authenticate(
+    external_context: ExternalContext,
+    #[case] args: &[&str],
+    #[case] expected: bool,
+) {
+    assert_that!(external_context.rover(args).command.can_authenticate()).is_equal_to(expected);
+}
+
+#[rstest]
+#[case::ordinary(&["config", "whoami"][..], true)]
+#[case::dev(&["dev"][..], false)]
+fn external_auth_warnings_name_inputs_but_not_values(
+    external_context: ExternalContext,
+    #[case] command: &[&str],
+    #[case] expected_warning: bool,
+) {
+    let mut args = vec![
+        "--access-token-file",
+        external_context.token.to_str().unwrap(),
+    ];
+    args.extend_from_slice(command);
+    let mut rover = external_context.rover(&args);
+    rover
+        .insert_env_var(RoverEnvKey::Key, "private-key")
+        .unwrap();
+    let capture = rover_print::print::testing::TerminalCapture::new(false);
+
+    rover
+        .external_authentication()
+        .unwrap()
+        .unwrap()
+        .warn(&capture)
+        .unwrap();
+
+    let expected = if expected_warning {
+        vec!["Warning: --access-token-file conflicts with APOLLO_KEY. Remove the conflicting credential inputs to use the application-supplied token. Authentication will fail when an authenticated operation starts.".to_string()]
+    } else {
+        vec![]
+    };
+    assert_that!(capture.lines()).is_equal_to(expected);
 }
 
 #[rstest]

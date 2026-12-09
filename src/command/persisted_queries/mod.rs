@@ -30,6 +30,11 @@ impl PersistedQueries {
         matches!(self.command, Command::Publish(_))
     }
 
+    /// Only `publish` talks to the Platform API.
+    pub(crate) const fn can_authenticate(&self) -> bool {
+        self.requires_client_config()
+    }
+
     pub async fn run<P: Print>(
         &self,
         client_config: Option<StudioClientConfig>,
