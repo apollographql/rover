@@ -108,11 +108,17 @@ jobs:
     # (`pull_request_target`) would run its code with an org admin key in the
     # environment, so skip instead: the merge queue runs this suite with
     # secrets before anything lands on main. Keyed on the event name so a
-    # merge queue or main run can never take this path.
+    # merge queue run can never take this path.
+    #
+    # Also skipped on a push to main: the merge queue already ran this suite
+    # on the exact commit that lands there. A push run exists only to save the
+    # build caches, which GitHub scopes to the branch that wrote them, so a
+    # merge queue run's caches can't be read by anything after it.
     if: >-
       ${{
-        !(github.event_name == 'pull_request'
-          && github.event.pull_request.head.repo.full_name != github.repository)
+        github.event_name != 'push'
+        && !(github.event_name == 'pull_request'
+             && github.event.pull_request.head.repo.full_name != github.repository)
       }}
     strategy:
       fail-fast: false
@@ -288,12 +294,14 @@ jobs:
       # Needs a key, so it's skipped on pull requests from forks for the same
       # reason as the E2E suite; the image build above still runs there. An
       # empty key on any other run makes whoami fail, so a missing secret
-      # can't pass silently.
+      # can't pass silently. A push to main only refreshes the image build
+      # cache, so it skips this too.
       - name: Verify HTTPS path with rover config whoami
         if: >-
           ${{
-            !(github.event_name == 'pull_request'
-              && github.event.pull_request.head.repo.full_name != github.repository)
+            github.event_name != 'push'
+            && !(github.event_name == 'pull_request'
+                 && github.event.pull_request.head.repo.full_name != github.repository)
           }}
         env:
           APOLLO_KEY: ${{ secrets.APOLLO_KEY_ROVER_E2E_TESTS }}
@@ -323,6 +331,7 @@ jobs:
             || needs.docker_smoke_tests.result == 'skipped'
             || (
                  needs.smoke_tests.result == 'skipped'
+                 && github.event_name != 'push'
                  && !(github.event_name == 'pull_request'
                       && github.event.pull_request.head.repo.full_name != github.repository)
                )

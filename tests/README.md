@@ -61,7 +61,7 @@ Particular tests can be targeted for a faster feedback loop:
 
 #### Smoke tests
 
-Smoke tests run against our supported architectures and operating systems automatically, on every pull request, in the merge queue, and on pushes to `main`. The [`run-smokes-on-pr.yml`](../.github/workflows/run-smokes-on-pr.yml) workflow calculates the federation and router versions to test, so there is nothing to trigger by hand.
+Smoke tests run against our supported architectures and operating systems automatically, on every pull request and in the merge queue. Pushes to `main` only rebuild the binaries to refresh the build caches: the merge queue has already tested that exact commit. The [`run-smokes-on-pr.yml`](../.github/workflows/run-smokes-on-pr.yml) workflow calculates the federation and router versions to test, so there is nothing to trigger by hand.
 
 ## Integration tests
 
