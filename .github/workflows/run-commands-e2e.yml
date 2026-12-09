@@ -1,4 +1,7 @@
 on:
+  # A push to main runs only the build steps, to save caches every pull
+  # request can read. The merge queue already tested this exact commit. See
+  # the same trigger in checks.yml.
   push:
     branches:
       - main
@@ -31,11 +34,21 @@ jobs:
           rover -V
       - name: Build Services
         run: cargo build -r -p regressions --example is_deprecated
-      - name: Run Tests
+      # Started before the build, as it always was, so it has the build's
+      # duration to start listening: the tests make one request and don't
+      # retry. A background process outlives its step for the rest of the job.
+      - name: Start Services
+        if: github.event_name != 'push'
         run: |
             ./target/release/examples/is_deprecated &
             echo $! > is_deprecated_service.pid
+      - name: Build Tests
+        run: |
             cargo build
+            cargo test --locked --package regressions --test cli_tests --no-run
+      - name: Run Tests
+        if: github.event_name != 'push'
+        run: |
             cargo test --locked --package regressions --test cli_tests -- introspection_cli_tests
             kill $(cat is_deprecated_service.pid)
 
@@ -57,10 +70,13 @@ jobs:
         run: |
           export PATH="$PATH:./target/release"
           rover -V
-      - name: Run Tests
+      - name: Build Tests
         run: |
             cargo build
-            cargo test --locked --package regressions --test cli_tests -- connectors_cli_tests
+            cargo test --locked --package regressions --test cli_tests --no-run
+      - name: Run Tests
+        if: github.event_name != 'push'
+        run: cargo test --locked --package regressions --test cli_tests -- connectors_cli_tests
 
   # The single context branch protection requires from this workflow. See the
   # equivalent job in checks.yml for why this shape is necessary.
