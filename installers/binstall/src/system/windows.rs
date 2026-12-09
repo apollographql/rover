@@ -1,6 +1,8 @@
 // most of this code is taken wholesale from this:
-// https://github.com/rust-lang/rustup/blob/master/src/cli/self_update/windows.rs
-use windows_registry::{CURRENT_USER, HSTRING};
+// https://github.com/rust-lang/rustup/blob/main/src/cli/self_update/windows.rs
+use windows_registry::{Key, CURRENT_USER, HSTRING};
+use windows_result::WIN32_ERROR;
+use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA};
 
 use crate::{Installer, InstallerError};
 
@@ -26,22 +28,21 @@ pub fn add_binary_to_path(installer: &Installer) -> Result<(), InstallerError> {
 // this returns None then the PATH variable is not unicode and we
 // should not mess with it.
 fn get_windows_path_var() -> Result<Option<HSTRING>, InstallerError> {
-    use windows_result::HRESULT;
-    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA};
-
-    let environment = CURRENT_USER.create("Environment")?;
+    let environment = registry_environment_key()?;
 
     let reg_value = environment.get_hstring("PATH");
     match reg_value {
         Ok(val) => Ok(Some(val)),
-        Err(e) if e.code() == HRESULT::from_win32(ERROR_INVALID_DATA) => {
+        Err(e) if e.code() == WIN32_ERROR(ERROR_INVALID_DATA).to_hresult() => {
             eprintln!(
                 "warn: the registry key HKEY_CURRENT_USER\\Environment\\PATH is not a string. \
                    Not modifying the PATH variable"
             );
             Ok(None)
         }
-        Err(e) if e.code() == HRESULT::from_win32(ERROR_FILE_NOT_FOUND) => Ok(Some(HSTRING::new())),
+        Err(e) if e.code() == WIN32_ERROR(ERROR_FILE_NOT_FOUND).to_hresult() => {
+            Ok(Some(HSTRING::new()))
+        }
         Err(e) => Err(e.into()),
     }
 }
@@ -52,7 +53,7 @@ fn add_to_path(old_path: HSTRING, path_str: HSTRING) -> Option<HSTRING> {
     if old_path.is_empty() {
         Some(path_str)
     } else if old_path
-        .windows(path_str.len())
+        .split(|&c| c == PATH_SEPARATOR)
         .any(|path| *path == *path_str)
     {
         None
@@ -62,6 +63,14 @@ fn add_to_path(old_path: HSTRING, path_str: HSTRING) -> Option<HSTRING> {
         new_path.push(old_path.to_os_string());
         Some(HSTRING::from(new_path))
     }
+}
+
+const PATH_SEPARATOR: u16 = b';' as u16;
+
+fn registry_environment_key() -> windows_registry::Result<Key> {
+    let mut options = CURRENT_USER.options();
+    options.read().write().create();
+    options.open("Environment")
 }
 
 fn apply_new_path(new_path: HSTRING) -> Result<(), InstallerError> {
@@ -74,7 +83,7 @@ fn apply_new_path(new_path: HSTRING) -> Result<(), InstallerError> {
         },
     };
 
-    let environment = CURRENT_USER.create("Environment")?;
+    let environment = registry_environment_key()?;
 
     if new_path.is_empty() {
         environment.remove_value("PATH")?;
@@ -83,6 +92,7 @@ fn apply_new_path(new_path: HSTRING) -> Result<(), InstallerError> {
     }
 
     // Tell other processes to update their environment
+    #[allow(clippy::unnecessary_cast)]
     unsafe {
         SendMessageTimeoutA(
             HWND_BROADCAST,
@@ -130,6 +140,21 @@ mod tests {
             Some(HSTRING::from(r"c:\users\example\.mybinary\bin;foo;bar;")),
             super::add_to_path(
                 HSTRING::from("foo;bar;"),
+                HSTRING::from(r"c:\users\example\.mybinary\bin")
+            )
+        );
+    }
+
+    #[test]
+    fn windows_install_adds_path_when_only_a_substring_of_another_entry() {
+        assert_eq!(
+            Some(HSTRING::from(
+                r"c:\users\example\.mybinary\bin;c:\users\example\.mybinary\bin-extra;xc:\users\example\.mybinary\bin"
+            )),
+            super::add_to_path(
+                HSTRING::from(
+                    r"c:\users\example\.mybinary\bin-extra;xc:\users\example\.mybinary\bin"
+                ),
                 HSTRING::from(r"c:\users\example\.mybinary\bin")
             )
         );
