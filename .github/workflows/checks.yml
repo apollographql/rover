@@ -1,4 +1,11 @@
 on:
+  # A push to main lands the exact commit the merge queue just tested, so it
+  # doesn't test anything again. It runs only so that each job saves its build
+  # cache: GitHub scopes caches to the branch that saved them, and only main's
+  # can be read by every pull request and merge queue run. Every job still
+  # runs on push, so steps that only verify are skipped there rather than whole
+  # jobs, and the skip checks in `commit_checks_complete` hold unchanged. Cargo
+  # Deny is the exception and still runs; see that job.
   push:
     branches:
       - main
@@ -48,6 +55,9 @@ jobs:
           max_attempts: 3
           timeout_minutes: 10
           command: mise install ${{ env.MISE_TOOLS }}
+      # Not skipped on push, unlike the other checks: the advisory database
+      # changes on its own, so main can start failing this with no commit,
+      # and it costs seconds to find out.
       - run: mise run cargo-deny
 
   fmt:
@@ -66,6 +76,7 @@ jobs:
         toolchain: nightly
         components: rustfmt
     - name: Format
+      if: github.event_name != 'push'
       run: cargo +nightly fmt --all -- --check
 
   clippy:
@@ -146,15 +157,20 @@ jobs:
           install_args: rust node npm:npm aqua:cargo-bins/cargo-binstall cargo:cargo-npm
         env:
           CARGO_NET_RETRY: "5"
-      - uses: ./.github/actions/download-artifact-with-retry
+      # Everything after tool setup only verifies the installers.
+      - if: github.event_name != 'push'
+        uses: ./.github/actions/download-artifact-with-retry
         with:
           name: installer-binary-${{ matrix.pkg }}
           path: target/${{ matrix.target }}/release
-      - run: cargo npm generate --target ${{ matrix.target }}
-      - run: node .mise/scripts/patch-npm-shim.js
-      - if: runner.os != 'Windows'
+      - if: github.event_name != 'push'
+        run: cargo npm generate --target ${{ matrix.target }}
+      - if: github.event_name != 'push'
+        run: node .mise/scripts/patch-npm-shim.js
+      - if: github.event_name != 'push' && runner.os != 'Windows'
         run: chmod +x installers/npm/@apollo/${{ matrix.pkg }}/rover
-      - run: mise run install_${{ matrix.package_manager }}
+      - if: github.event_name != 'push'
+        run: mise run install_${{ matrix.package_manager }}
         env:
           PLATFORM_PKG: ${{ matrix.pkg }}
           ROVER_PACKAGES_BASE: ${{ github.workspace }}
@@ -202,8 +218,14 @@ jobs:
         run: |
           sudo apt-get update -o Acquire::Retries=3
           sudo apt-get install --yes --no-install-recommends -o Acquire::Retries=3 musl-tools
-      - run: mise run test ${{ matrix.runner == 'ubuntu-latest' && ' --target x86_64-unknown-linux-musl' || '' }}
-      - uses: ./.github/actions/upload-artifact-with-retry
+      # Built separately so a push to main can stop here, with everything the
+      # cache needs compiled. On every other run the next step reuses it.
+      - name: Build the tests
+        run: mise run test --no-run ${{ matrix.runner == 'ubuntu-latest' && ' --target x86_64-unknown-linux-musl' || '' }}
+      - if: github.event_name != 'push'
+        run: mise run test ${{ matrix.runner == 'ubuntu-latest' && ' --target x86_64-unknown-linux-musl' || '' }}
+      - if: github.event_name != 'push'
+        uses: ./.github/actions/upload-artifact-with-retry
         with:
           name: installer-binary-${{ matrix.pkg }}
           path: ${{ matrix.binary_path }}
@@ -229,6 +251,7 @@ jobs:
           cargo build --locked -p rover
           cargo test --locked -p rover --test network_denied --no-run
       - name: Run the offline tests with no route out
+        if: github.event_name != 'push'
         run: |
           set -euo pipefail
 
@@ -307,8 +330,13 @@ jobs:
         # rustup, not mise's data directory, holds the toolchain, so there's nothing to cache.
         cache: false
         install_args: rust
-    - run: mise run test
-    - run: mise run check-glibc
+    # See the `test` job for why the build is its own step.
+    - name: Build the tests
+      run: mise run test --no-run
+    - if: github.event_name != 'push'
+      run: mise run test
+    - if: github.event_name != 'push'
+      run: mise run check-glibc
 
   # Branch protection requires this job and nothing else from this workflow, so
   # adding, renaming or gating a job above no longer means hand-editing the list
