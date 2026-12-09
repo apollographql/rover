@@ -672,26 +672,22 @@ mod tests {
     pub async fn test_a_customer_endpoint_never_rejects_the_apollo_credential_with_partial_data(
         #[case] message: &str,
     ) -> Result<()> {
-        let message = message.to_string();
+        let error = graphql_client::Error {
+            message: message.to_string(),
+            locations: None,
+            path: None,
+            extensions: None,
+        };
+        let body = serde_json::to_vec(&graphql_client::Response::<TestQueryResponse> {
+            data: Some(TestQueryResponse { inner_data: 0 }),
+            errors: Some(vec![error.clone()]),
+            extensions: None,
+        })?;
         let mut mock = MockHttpService::new();
         expect_poll_ready!(mock);
         mock.expect_call().returning(move |_| {
-            let error = graphql_client::Error {
-                message: message.clone(),
-                locations: None,
-                path: None,
-                extensions: None,
-            };
-            let graphql_response: graphql_client::Response<TestQueryResponse> =
-                graphql_client::Response {
-                    data: Some(TestQueryResponse { inner_data: 0 }),
-                    errors: Some(vec![error]),
-                    extensions: None,
-                };
             future::ready(Ok(http::Response::builder()
-                .body(Full::new(Bytes::from(
-                    serde_json::to_vec(&graphql_response).unwrap(),
-                )))
+                .body(Full::new(Bytes::from(body.clone())))
                 .unwrap()))
         });
 
@@ -703,9 +699,19 @@ mod tests {
             GraphQLRequest::new(TestQueryVariables { variable: 7 });
         let result = service.oneshot(request).await;
 
-        assert_that!(result)
-            .is_err()
-            .matches(|err| matches!(err, GraphQLServiceError::PartialError { .. }));
+        let partial = match result {
+            Err(GraphQLServiceError::PartialError {
+                data,
+                errors,
+                friendly_errors_detail,
+            }) => Some((data, errors, friendly_errors_detail)),
+            _ => None,
+        };
+        assert_that!(partial).is_equal_to(Some((
+            TestQueryResponse { inner_data: 0 },
+            vec![error],
+            vec![message.to_string()],
+        )));
         Ok(())
     }
 
