@@ -81,7 +81,10 @@ jobs:
   # The single context branch protection requires from this workflow. See the
   # equivalent job in checks.yml for why this shape is necessary.
   command_e2e_complete:
-    name: Command E2E Complete
+    # Renamed on a push to main so that this name, on main's commit, belongs
+    # only to the merge queue run that tested it: the README badges read it
+    # there. Branch protection never looks at push runs, so it's unaffected.
+    name: ${{ github.event_name == 'push' && 'Command E2E Cache Build Complete' || 'Command E2E Complete' }}
     if: always()
     needs: [changes, introspection_e2e, connectors_e2e]
     runs-on: ubuntu-latest

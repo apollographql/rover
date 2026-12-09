@@ -346,7 +346,10 @@ jobs:
   # advisory tier: a check worth running on every pull request is worth blocking
   # on, and a job that is only sometimes trusted is a job nobody reads.
   commit_checks_complete:
-    name: Commit Checks Complete
+    # Renamed on a push to main so that this name, on main's commit, belongs
+    # only to the merge queue run that tested it: the README badges read it
+    # there. Branch protection never looks at push runs, so it's unaffected.
+    name: ${{ github.event_name == 'push' && 'Commit Checks Cache Build Complete' || 'Commit Checks Complete' }}
     if: always()
     needs:
       - changes
