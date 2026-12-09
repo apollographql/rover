@@ -48,32 +48,74 @@ struct SimplifiedErrorList {
 impl From<&Vec<graphql_client::Error>> for SimplifiedErrorList {
     fn from(errors: &Vec<graphql_client::Error>) -> Self {
         Self {
-            errors: errors
-                .iter()
-                .flat_map(|error| {
-                    // Some upstream services wrap a nested error body in
-                    // `extensions.response` (e.g. a federated subgraph's own
-                    // error response); surface those messages too. But
-                    // always include the error's own top-level `message`
-                    // first - that's where Studio's own credential-rejection
-                    // errors ("Unauthorized: Invalid credentials provided")
-                    // actually live, with no nested `response` extension at all.
-                    let nested = error
-                        .extensions
-                        .as_ref()
-                        .and_then(|extensions| extensions.get("response"))
-                        .map(ToString::to_string)
-                        .and_then(|response| {
-                            serde_json::from_str::<PartialErrorInnerBody>(&response).ok()
-                        })
-                        .map(|partial_error_inner_body| partial_error_inner_body.body.errors)
-                        .into_iter()
-                        .flatten()
-                        .map(|partial_error_inner_error| partial_error_inner_error.message);
-                    std::iter::once(error.message.clone()).chain(nested)
-                })
-                .collect(),
+            errors: errors.iter().flat_map(ErrorMessages::messages).collect(),
         }
+    }
+}
+
+/// Every message a GraphQL error carries.
+trait ErrorMessages {
+    fn messages(&self) -> impl Iterator<Item = String>;
+}
+
+impl ErrorMessages for graphql_client::Error {
+    fn messages(&self) -> impl Iterator<Item = String> {
+        // Some upstream services wrap a nested error body in `extensions.response` (e.g. a
+        // federated subgraph's own error response); surface those messages too. But always
+        // include the error's own top-level `message` first - that's where Studio's own
+        // credential-rejection errors ("Unauthorized: Invalid credentials provided") actually
+        // live, with no nested `response` extension at all.
+        let nested = self
+            .extensions
+            .as_ref()
+            .and_then(|extensions| extensions.get("response"))
+            .map(ToString::to_string)
+            .and_then(|response| serde_json::from_str::<PartialErrorInnerBody>(&response).ok())
+            .map(|partial_error_inner_body| partial_error_inner_body.body.errors)
+            .into_iter()
+            .flatten()
+            .map(|partial_error_inner_error| partial_error_inner_error.message);
+        std::iter::once(self.message.clone()).chain(nested)
+    }
+}
+
+/// The message Studio puts in a GraphQL error when it refuses a credential. The status is in the
+/// message because it never was a status on the response: Studio answers `200`.
+pub const REJECTED_CREDENTIAL_MESSAGE: &str = "406: Not Acceptable";
+
+/// Recognizes a GraphQL response in which the Platform API rejected the credential.
+///
+/// The Platform API can refuse a credential with a `200` response whose GraphQL errors say so,
+/// either as [`REJECTED_CREDENTIAL_MESSAGE`] or with a message mentioning "unauthorized" or
+/// "invalid credentials", including in an error nested in `extensions.response`. Only Studio
+/// speaks this protocol: don't apply it to a customer's own GraphQL endpoint, which could return
+/// the same messages for unrelated reasons.
+pub trait CredentialRejection {
+    /// Whether this says the credential was rejected.
+    fn rejects_credential(&self) -> bool;
+}
+
+impl CredentialRejection for graphql_client::Error {
+    fn rejects_credential(&self) -> bool {
+        self.message == REJECTED_CREDENTIAL_MESSAGE
+            || self.messages().any(|message| {
+                let message = message.to_lowercase();
+                message.contains("unauthorized") || message.contains("invalid credentials")
+            })
+    }
+}
+
+impl CredentialRejection for [graphql_client::Error] {
+    fn rejects_credential(&self) -> bool {
+        self.iter().any(CredentialRejection::rejects_credential)
+    }
+}
+
+impl<T> CredentialRejection for graphql_client::Response<T> {
+    fn rejects_credential(&self) -> bool {
+        self.errors
+            .as_deref()
+            .is_some_and(CredentialRejection::rejects_credential)
     }
 }
 
@@ -333,6 +375,7 @@ mod tests {
     use rover_tower::test::{expect_poll_ready, MockCloneService};
     use rstest::rstest;
     use serde::{Deserialize, Serialize};
+    use serde_json::json;
     use speculoos::prelude::*;
     use tokio::task;
     use tower::{Service, ServiceBuilder, ServiceExt};
@@ -340,7 +383,8 @@ mod tests {
     use url::Url;
 
     use super::{
-        GraphQLLayer, GraphQLRequest, GraphQLService, GraphQLServiceError, JSON_CONTENT_TYPE,
+        CredentialRejection, GraphQLLayer, GraphQLRequest, GraphQLService, GraphQLServiceError,
+        JSON_CONTENT_TYPE,
     };
 
     struct TestQuery {}
@@ -726,5 +770,36 @@ mod tests {
             .expect("cause is still linked")
             .to_string())
         .is_equal_to("the upstream service refused the request".to_string());
+    }
+
+    #[rstest]
+    #[case::studio_status_message(json!({"errors": [{"message": "406: Not Acceptable"}]}), true)]
+    #[case::unauthorized(
+        json!({"errors": [{"message": "Unauthorized: Invalid credentials provided"}]}),
+        true
+    )]
+    #[case::invalid_credentials_any_case(json!({"errors": [{"message": "INVALID CREDENTIALS"}]}), true)]
+    #[case::nested(
+        json!({"errors": [{
+            "message": "upstream failed",
+            "extensions": {"response": {"body": {"errors": [{"message": "Unauthorized"}]}}}
+        }]}),
+        true
+    )]
+    #[case::one_of_several(
+        json!({"errors": [{"message": "lookup failed"}, {"message": "406: Not Acceptable"}]}),
+        true
+    )]
+    #[case::unrelated(json!({"errors": [{"message": "lookup failed"}]}), false)]
+    #[case::status_in_other_text(json!({"errors": [{"message": "status 406 was not acceptable"}]}), false)]
+    #[case::no_errors(json!({"data": {"me": null}}), false)]
+    fn a_response_rejects_the_credential_only_when_an_error_says_so(
+        #[case] body: serde_json::Value,
+        #[case] expected: bool,
+    ) {
+        let response: graphql_client::Response<serde_json::Value> =
+            serde_json::from_value(body).unwrap();
+
+        assert_that!(response.rejects_credential()).is_equal_to(expected);
     }
 }
