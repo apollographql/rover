@@ -68,7 +68,15 @@ impl Auth {
                     .run(client_config.config, oauth_config, profile)
                     .await
             }
-            AuthCommand::Whoami(command) => command.run(client_config, oauth_config, profile).await,
+            AuthCommand::Whoami(command) => {
+                command
+                    .run(
+                        client_config.with_external_authentication(None),
+                        oauth_config,
+                        profile,
+                    )
+                    .await
+            }
             AuthCommand::Grants(command) => {
                 command
                     .run(
