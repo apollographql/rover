@@ -56,7 +56,7 @@ impl Service<()> for MakeFetchRemoteSubgraphs {
                 .authenticated_service(&profile)
                 .map_err(MakeFetchRemoteSubgraphsError::StudioClient)?;
             let graphql_service = ServiceBuilder::new()
-                .layer(GraphQLLayer::default())
+                .layer(GraphQLLayer::studio())
                 .service(http_service);
             let subgraph_fetch_all = SubgraphFetchAll::new(graphql_service);
             Ok::<_, MakeFetchRemoteSubgraphsError>(FetchRemoteSubgraphs::new(subgraph_fetch_all))

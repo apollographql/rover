@@ -323,18 +323,15 @@ impl StudioClient {
         let credential = match &self.credential {
             StudioCredential::Stored(credential) => credential,
             StudioCredential::External(source) => {
-                return Ok(GraphQLService::new(
-                    None,
-                    self.external_service(
-                        source,
-                        ExternalRetry::Standard,
-                        self.external_attempt_timeout,
-                    )?,
-                ));
+                return Ok(GraphQLService::studio(self.external_service(
+                    source,
+                    ExternalRetry::Standard,
+                    self.external_attempt_timeout,
+                )?));
             }
         };
         let service = ServiceBuilder::new()
-            .layer(GraphQLLayer::default())
+            .layer(GraphQLLayer::studio())
             .layer(BoxCloneServiceLayer::new(
                 // Inside the box so `HttpService`'s error type - and this function's return
                 // type - stay as they are, and above the retry layer so a rejection is never
@@ -382,14 +379,15 @@ impl StudioClient {
         let credential = match &self.credential {
             StudioCredential::Stored(credential) => credential,
             StudioCredential::External(source) => {
-                return Ok(GraphQLService::new(
-                    None,
-                    self.external_service(source, ExternalRetry::Standard, attempt_timeout)?,
-                ));
+                return Ok(GraphQLService::studio(self.external_service(
+                    source,
+                    ExternalRetry::Standard,
+                    attempt_timeout,
+                )?));
             }
         };
         let service = ServiceBuilder::new()
-            .layer(GraphQLLayer::default())
+            .layer(GraphQLLayer::studio())
             .layer(BoxCloneServiceLayer::new(
                 // Inside the box so `HttpService`'s error type - and this function's return
                 // type - stay as they are, and above the retry layer so a rejection is never
@@ -436,10 +434,11 @@ impl StudioClient {
                 let source = source
                     .clone()
                     .map_response(move |token| capture.observe(token));
-                Ok(GraphQLService::new(
-                    None,
-                    self.external_service(&source, ExternalRetry::Standard, attempt_timeout)?,
-                ))
+                Ok(GraphQLService::studio(self.external_service(
+                    &source,
+                    ExternalRetry::Standard,
+                    attempt_timeout,
+                )?))
             }
             StudioCredential::Stored(_) => {
                 self.studio_graphql_service_with_attempt_timeout(attempt_timeout)
@@ -460,14 +459,15 @@ impl StudioClient {
         let credential = match &self.credential {
             StudioCredential::Stored(credential) => credential,
             StudioCredential::External(source) => {
-                return Ok(GraphQLService::new(
-                    None,
-                    self.external_service(source, ExternalRetry::Never, timeout)?,
-                ));
+                return Ok(GraphQLService::studio(self.external_service(
+                    source,
+                    ExternalRetry::Never,
+                    timeout,
+                )?));
             }
         };
         let service = ServiceBuilder::new()
-            .layer(GraphQLLayer::default())
+            .layer(GraphQLLayer::studio())
             .layer(BoxCloneServiceLayer::new(
                 // Inside the box so `HttpService`'s error type - and this function's return
                 // type - stay as they are. `PermissionDeniedLayer` only lives here, not in

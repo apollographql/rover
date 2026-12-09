@@ -148,7 +148,7 @@ impl Check {
     ) -> RoverResult<GraphQlService> {
         let http_service = client_config.authenticated_service(profile)?;
         Ok(ServiceBuilder::new()
-            .layer(GraphQLLayer::default())
+            .layer(GraphQLLayer::studio())
             .service(http_service))
     }
 }

@@ -65,8 +65,7 @@ impl Transport {
                     Self::TowerNoRetry => {
                         client.studio_graphql_service_with_timeout(Duration::from_secs(2))?
                     }
-                    Self::AuthenticatedHttp => GraphQLService::new(
-                        None,
+                    Self::AuthenticatedHttp => GraphQLService::studio(
                         client.authenticated_http_service(Duration::from_secs(2))?,
                     ),
                     Self::Post | Self::PostNoRetry => unreachable!(),

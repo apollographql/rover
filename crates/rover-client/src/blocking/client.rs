@@ -9,6 +9,7 @@ use reqwest::{
     header::{HeaderMap, HeaderValue},
     Client as ReqwestClient, Response, StatusCode,
 };
+use rover_graphql::CredentialRejection;
 use rover_http::{
     retry::is_retryable_status,
     trace::{log_attempt_outcome, stamp, TraceId},
@@ -294,10 +295,6 @@ impl GraphQLClient {
     }
 }
 
-/// Studio's response to any rejected credential. The status is in the message because it never
-/// was a status on the response: Studio answers `200` and puts the status line in the body.
-const REJECTED_CREDENTIAL_MESSAGE: &str = "406: Not Acceptable";
-
 fn handle_graphql_body_errors(
     errors: Vec<GraphQLError>,
     endpoint_kind: EndpointKind,
@@ -306,14 +303,13 @@ fn handle_graphql_body_errors(
         Ok(())
     } else {
         tracing::debug!("GraphQL response errors: {:?}", errors);
-        // The message says nothing about _why_ the credential was refused, so `StudioClient`
-        // refines this where it can. Only Studio speaks this protocol: a customer's own
-        // subgraph could return the same message for unrelated reasons.
+        // Studio words a credential rejection several ways (a 406 status message, "Unauthorized",
+        // "Invalid credentials"), and none says _why_ the credential was refused, so
+        // `StudioClient` refines this where it can. Only Studio speaks this protocol: a
+        // customer's own subgraph could return the same messages for unrelated reasons.
         // See https://github.com/apollographql/rover/issues/1171.
-        let credential_rejected = endpoint_kind == EndpointKind::ApolloStudio
-            && errors
-                .iter()
-                .any(|error| error.message == REJECTED_CREDENTIAL_MESSAGE);
+        let credential_rejected =
+            endpoint_kind == EndpointKind::ApolloStudio && errors.rejects_credential();
         if credential_rejected {
             Err(RoverClientError::InvalidKey)
         } else {
@@ -349,6 +345,9 @@ mod tests {
     use std::error::Error;
 
     use httpmock::prelude::*;
+    use rover_graphql::REJECTED_CREDENTIAL_MESSAGE;
+    use rstest::rstest;
+    use speculoos::prelude::*;
 
     use super::*;
 
@@ -390,6 +389,43 @@ mod tests {
         ];
         let error = handle_graphql_body_errors(errors, EndpointKind::ApolloStudio).unwrap_err();
         assert!(matches!(error, RoverClientError::InvalidKey));
+    }
+
+    #[test]
+    fn it_returns_invalid_key_for_a_rejection_message_the_tower_client_also_recognizes() {
+        let errors = vec![GraphQLError {
+            message: "Unauthorized: Invalid credentials provided".to_string(),
+            locations: None,
+            extensions: None,
+            path: None,
+        }];
+        let error = handle_graphql_body_errors(errors, EndpointKind::ApolloStudio).unwrap_err();
+        assert!(matches!(error, RoverClientError::InvalidKey));
+    }
+
+    // Studio also says "Unauthorized" when a valid key lacks a role, which is not a bad key.
+    #[rstest]
+    #[case::code_in_message("NOT_ALLOWED_BY_USER_ROLE: Unauthorized", None)]
+    #[case::code_in_extensions(
+        "Unauthorized",
+        Some(serde_json::json!({ "code": "NOT_ALLOWED_BY_ACCOUNT_PLAN" }))
+    )]
+    #[case::request_unauthorized(
+        "Unauthorized",
+        Some(serde_json::json!({ "code": "REQUEST_UNAUTHORIZED" }))
+    )]
+    fn it_does_not_blame_the_api_key_when_a_valid_key_lacks_permission(
+        #[case] message: &str,
+        #[case] extensions: Option<serde_json::Value>,
+    ) {
+        let errors = vec![GraphQLError {
+            message: message.to_string(),
+            locations: None,
+            extensions: extensions.map(|value| serde_json::from_value(value).unwrap()),
+            path: None,
+        }];
+        let error = handle_graphql_body_errors(errors, EndpointKind::ApolloStudio).unwrap_err();
+        assert_that!(error.to_string()).is_equal_to(message.to_string());
     }
 
     #[test]
