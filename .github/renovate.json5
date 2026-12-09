@@ -1,23 +1,17 @@
 {
-  extends: [
-    "github>Turbo87/renovate-config//rust/updateToolchain",
-    ":automergeStableNonMajor"
-  ],
+  extends: ["github>Turbo87/renovate-config//rust/updateToolchain"],
   ignorePaths: [".github/workflows/issue-triage.lock.yml"],
-  platformAutomerge: true,
-  // Wait before proposing a new release: a malicious or compromised release
-  // is usually yanked within days, and Renovate PRs build and run code in CI
-  // before anyone reviews it. Vulnerability fixes aren't delayed.
+  // Nothing merges on its own: a person reviews every update before it
+  // reaches the merge queue, where CI runs with the org admin GraphOS key.
+  // And wait before proposing a release: a malicious or compromised one is
+  // usually yanked within days, while a PR's CI runs its code before anyone
+  // has reviewed it. Vulnerability fixes aren't delayed.
+  automerge: false,
   minimumReleaseAge: "3 days",
   packageRules: [
     {
       matchPackageNames: ["apollographql/federation-rs"],
       extractVersion: "^supergraph@(?<version>v\\d+\\.\\d+\\.\\d+)$",
-      automerge: false,
-    },
-    {
-      matchPackageNames: ["apollographql/router"],
-      automerge: false,
     },
     {
       matchPackageNames: ["apollographql/router"],

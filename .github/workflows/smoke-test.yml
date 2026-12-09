@@ -209,7 +209,7 @@ jobs:
           APOLLO_KEY: ${{ secrets.APOLLO_KEY_ROVER_E2E_TESTS }}
           APOLLO_KEY_ROVER_E2E_MONOGRAPH: ${{ secrets.APOLLO_KEY_ROVER_E2E_MONOGRAPH }}
           # The client-credential pair lifecycle test (tests/e2e/api_key) skips here: it needs the
-          # org admin key, which only the reviewer-approved job in run-smokes-on-pr.yml gets.
+          # org admin key, which only its own merge queue job in run-smokes-on-pr.yml gets.
         with:
           max_attempts: 2
           timeout_minutes: 10
@@ -240,7 +240,7 @@ jobs:
           APOLLO_KEY: ${{ secrets.APOLLO_KEY_ROVER_E2E_TESTS }}
           APOLLO_KEY_ROVER_E2E_MONOGRAPH: ${{ secrets.APOLLO_KEY_ROVER_E2E_MONOGRAPH }}
           # The client-credential pair lifecycle test (tests/e2e/api_key) skips here: it needs the
-          # org admin key, which only the reviewer-approved job in run-smokes-on-pr.yml gets.
+          # org admin key, which only its own merge queue job in run-smokes-on-pr.yml gets.
         with:
           max_attempts: 2
           timeout_minutes: 10

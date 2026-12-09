@@ -50,20 +50,18 @@ jobs:
       router-versions: '${{ needs.calculate_correct_version_ranges.outputs.router_versions }}'
     secrets: inherit
 
-  # The client-credential pair lifecycle needs an org admin's GraphOS key, and
-  # a pull request's code runs with whatever key it's given before anyone has
-  # reviewed it, including Renovate's, which merge on their own. So the key
-  # lives only in the `e2e-org-admin` environment, which needs a reviewer to
-  # approve each run. Pull requests only, so each change asks for one
-  # approval, and it isn't a required check: an unapproved run waits without
-  # blocking the merge.
+  # The client-credential pair lifecycle needs an org admin's GraphOS key. A
+  # pull request's code runs before anyone has reviewed it, so it never gets
+  # the key: it lives only in the `e2e-org-admin` environment, which serves
+  # only `main` and merge queue branches. Everything in the merge queue has
+  # been approved by a reviewer first, Renovate's updates included, since
+  # they no longer merge on their own.
   client_credential_pairs:
-    name: "Client-credential pair lifecycle (needs approval)"
+    name: "Client-credential pair lifecycle"
     needs: [changes, run-smokes]
     if: >-
       ${{
-        github.event_name == 'pull_request'
-        && github.event.pull_request.head.repo.full_name == github.repository
+        github.event_name != 'pull_request'
         && needs.changes.outputs.code == 'true'
       }}
     runs-on: ubuntu-latest
@@ -125,7 +123,7 @@ jobs:
   smoke_tests_complete:
     name: Smoke Tests Complete
     if: always()
-    needs: [changes, calculate_correct_version_ranges, run-smokes]
+    needs: [changes, calculate_correct_version_ranges, run-smokes, client_credential_pairs]
     runs-on: ubuntu-latest
     steps:
       # See the equivalent step in checks.yml: without this, a broken `code`
@@ -159,6 +157,7 @@ jobs:
             needs.changes.outputs.code == 'true' && (
                  needs.calculate_correct_version_ranges.result == 'skipped'
               || needs['run-smokes'].result == 'skipped'
+              || (github.event_name != 'pull_request' && needs.client_credential_pairs.result == 'skipped')
             )
           }}
         run: |
