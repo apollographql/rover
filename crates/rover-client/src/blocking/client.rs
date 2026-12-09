@@ -346,6 +346,8 @@ mod tests {
 
     use httpmock::prelude::*;
     use rover_graphql::REJECTED_CREDENTIAL_MESSAGE;
+    use rstest::rstest;
+    use speculoos::prelude::*;
 
     use super::*;
 
@@ -399,6 +401,31 @@ mod tests {
         }];
         let error = handle_graphql_body_errors(errors, EndpointKind::ApolloStudio).unwrap_err();
         assert!(matches!(error, RoverClientError::InvalidKey));
+    }
+
+    // Studio also says "Unauthorized" when a valid key lacks a role, which is not a bad key.
+    #[rstest]
+    #[case::code_in_message("NOT_ALLOWED_BY_USER_ROLE: Unauthorized", None)]
+    #[case::code_in_extensions(
+        "Unauthorized",
+        Some(serde_json::json!({ "code": "NOT_ALLOWED_BY_ACCOUNT_PLAN" }))
+    )]
+    #[case::request_unauthorized(
+        "Unauthorized",
+        Some(serde_json::json!({ "code": "REQUEST_UNAUTHORIZED" }))
+    )]
+    fn it_does_not_blame_the_api_key_when_a_valid_key_lacks_permission(
+        #[case] message: &str,
+        #[case] extensions: Option<serde_json::Value>,
+    ) {
+        let errors = vec![GraphQLError {
+            message: message.to_string(),
+            locations: None,
+            extensions: extensions.map(|value| serde_json::from_value(value).unwrap()),
+            path: None,
+        }];
+        let error = handle_graphql_body_errors(errors, EndpointKind::ApolloStudio).unwrap_err();
+        assert_that!(error.to_string()).is_equal_to(message.to_string());
     }
 
     #[test]

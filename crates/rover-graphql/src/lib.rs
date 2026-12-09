@@ -87,7 +87,9 @@ pub const REJECTED_CREDENTIAL_MESSAGE: &str = "406: Not Acceptable";
 ///
 /// The Platform API can refuse a credential with a `200` response whose GraphQL errors say so,
 /// either as [`REJECTED_CREDENTIAL_MESSAGE`] or with a message mentioning "unauthorized" or
-/// "invalid credentials", including in an error nested in `extensions.response`. Only Studio
+/// "invalid credentials", including in an error nested in `extensions.response`. An error that
+/// says a valid credential is not permitted to do something (a `NOT_ALLOWED_BY_*` code, or
+/// `REQUEST_UNAUTHORIZED`) also says "unauthorized" but is not a rejected credential. Only Studio
 /// speaks this protocol: don't apply it to a customer's own GraphQL endpoint, which could return
 /// the same messages for unrelated reasons.
 pub trait CredentialRejection {
@@ -98,10 +100,40 @@ pub trait CredentialRejection {
 impl CredentialRejection for graphql_client::Error {
     fn rejects_credential(&self) -> bool {
         self.message == REJECTED_CREDENTIAL_MESSAGE
-            || self.messages().any(|message| {
-                let message = message.to_lowercase();
-                message.contains("unauthorized") || message.contains("invalid credentials")
-            })
+            || (!self.denies_permission()
+                && self.messages().any(|message| {
+                    let message = message.to_lowercase();
+                    message.contains("unauthorized") || message.contains("invalid credentials")
+                }))
+    }
+}
+
+/// Error code Studio gives a request that is not allowed to do something with a valid credential.
+const REQUEST_UNAUTHORIZED_CODE: &str = "REQUEST_UNAUTHORIZED";
+
+/// Prefix of the codes Studio gives a valid credential that lacks a role, plan or membership.
+const NOT_ALLOWED_CODE_PREFIX: &str = "NOT_ALLOWED_BY_";
+
+/// Recognizes an error Studio gives a valid credential that is not permitted to do something.
+trait PermissionDenial {
+    /// Whether Studio says the credential is valid but not permitted to do this. These messages
+    /// also say "Unauthorized", so they must not be taken as a rejected credential.
+    fn denies_permission(&self) -> bool;
+}
+
+impl PermissionDenial for graphql_client::Error {
+    fn denies_permission(&self) -> bool {
+        let code = self
+            .extensions
+            .as_ref()
+            .and_then(|extensions| extensions.get("code"))
+            .and_then(serde_json::Value::as_str);
+        // Some Studio errors carry their code only as a prefix of the message.
+        code == Some(REQUEST_UNAUTHORIZED_CODE)
+            || code.is_some_and(|code| code.starts_with(NOT_ALLOWED_CODE_PREFIX))
+            || self
+                .messages()
+                .any(|message| message.starts_with(NOT_ALLOWED_CODE_PREFIX))
     }
 }
 
@@ -758,6 +790,55 @@ mod tests {
         assert_that!(result)
             .is_err()
             .matches(|err| matches!(err, GraphQLServiceError::InvalidCredentials()));
+        Ok(())
+    }
+
+    // Studio says "Unauthorized" when a valid credential lacks a role, plan or membership. That
+    // is the user's permission problem, not a rejected credential.
+    #[rstest]
+    #[case::code_in_message("NOT_ALLOWED_BY_USER_ROLE: Unauthorized", None)]
+    #[case::code_in_extensions(
+        "Unauthorized",
+        Some(serde_json::json!({ "code": "NOT_ALLOWED_BY_ACCOUNT_PLAN" }))
+    )]
+    #[case::request_unauthorized(
+        "Unauthorized",
+        Some(serde_json::json!({ "code": "REQUEST_UNAUTHORIZED" }))
+    )]
+    #[tokio::test]
+    pub async fn test_a_permission_denial_is_not_a_rejected_credential(
+        #[case] message: &str,
+        #[case] extensions: Option<serde_json::Value>,
+    ) -> Result<()> {
+        let error = graphql_client::Error {
+            message: message.to_string(),
+            locations: None,
+            path: None,
+            extensions: extensions.map(|value| serde_json::from_value(value).unwrap()),
+        };
+        let body = serde_json::to_vec(&graphql_client::Response::<TestQueryResponse> {
+            data: None,
+            errors: Some(vec![error.clone()]),
+            extensions: None,
+        })?;
+        let mut mock = MockHttpService::new();
+        expect_poll_ready!(mock);
+        mock.expect_call().returning(move |_| {
+            future::ready(Ok(http::Response::builder()
+                .body(Full::new(Bytes::from(body.clone())))
+                .unwrap()))
+        });
+
+        let service = GraphQLService::studio(MockCloneService::new(mock));
+        let request: GraphQLRequest<TestQuery> =
+            GraphQLRequest::new(TestQueryVariables { variable: 7 });
+        let result = service.oneshot(request).await;
+
+        let errors = match result {
+            Err(GraphQLServiceError::NoData(errors)) => Some(errors),
+            _ => None,
+        };
+        assert_that!(errors).is_equal_to(Some(vec![error]));
         Ok(())
     }
 
