@@ -46,7 +46,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
   | `rover proposal diff <PROPOSAL_REF>` | reads | Prints the proposal's schema changes as a patch. |
   | `rover proposal create <GRAPH_REF>` | writes | Creates a proposal from a source variant and saves your local subgraph schemas as its first revision. |
   | `rover proposal revise <PROPOSAL_REF>` | writes | Saves your local subgraph schemas as a new revision of an existing proposal, then waits for checks. |
-  | `rover proposal update <PROPOSAL_REF>` | writes | Brings the source variant's newer changes into the proposal in GraphOS, as a merge revision GraphOS computes. Changes nothing on your disk unless you pass `--write-merged`. Takes your schemas only to resolve conflicts. With `--dry-run`, previews the update and saves nothing. |
+  | `rover proposal update <PROPOSAL_REF>` | writes | Brings the proposal up-to-date with any drift in the source variant in GraphOS. Changes nothing on your disk unless you pass `--write-merged`. Takes your schemas only to resolve conflicts. With `--dry-run`, previews the update and saves nothing. |
   | `rover proposal edit <PROPOSAL_REF>` | writes | Changes the title or description. Never touches schemas, so it makes no revision and runs no checks. |
   | `rover proposal set-status <PROPOSAL_REF> <STATUS>` | writes | Moves the proposal between `draft`, `open`, and `closed`. |
   | `rover proposal reviewers list <GRAPH_ID>` | reads | Finds the reviewer IDs you can request. |
