@@ -341,8 +341,8 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
 
   The JSON error carries `base_revision_id`, `latest_revision_id`, and the newer revision's author as fields.
 - **FR44**: A save whose base revision GraphOS doesn't yet report as usable, as can happen just after a proposal is created, fails without saving, as an unclassified error whose message says to retry shortly; Rover first reads the revision once more. A save whose base revision is no longer the latest fails as FR43 describes.
-- **FR45**: A proposal in `closed` or `implemented` can't take a revision. Rover reports GraphOS's refusal with the status error of §3.15.
-- **FR46**: **Precedence.** `revise` checks in this order, and the first that applies decides the outcome: usage errors (FR41); the no-op (FR42); the concurrent revision (FR43); then GraphOS's refusals, including a base revision not yet usable (FR44) and a status that can't take a revision (FR45). A save whose subgraphs already match therefore reports `saved: false` and exits as FR49 describes for a no-op, even on a `closed` proposal. `create` and `update` follow the same order for their saves.
+- **FR45**: A proposal in `closed` or `implemented` can't take a revision. Rover reports GraphOS's refusal with the status error of §3.15. A proposal in `approved` can take one. Whether the new revision dismisses the earlier approvals and returns the proposal to `open` is a graph setting GraphOS applies and Rover can't read, so Rover never claims either outcome in advance. It reports the status GraphOS returns after the save (FR51), and a review of the earlier revision is reported as not for the latest revision (FR17).
+- **FR46**: **Precedence.** `revise` checks in this order, and the first that applies decides the outcome: usage errors (FR41); the no-op (FR42); the concurrent revision (FR43); then GraphOS's refusals, including a base revision not yet usable (FR44) and a status that can't take a revision (FR45). A save whose subgraphs already match therefore reports `saved: false` and exits as FR49 describes for a no-op, even on a `closed` proposal, and `data.status` shows `closed`. `create` and `update` follow the same order for their saves.
 - **FR47**: Rover must attach the same git context to the revision that `rover subgraph publish` attaches to a publish, detected the same way, so a reviewer can trace a revision to its commit.
 - **FR48**: **Waiting.** By default, after saving, Rover waits for the revision's composition and checks to finish, up to the checks timeout Rover already applies to `rover subgraph check`, and reports the final result. `--wait-timeout-seconds <N>` overrides the limit for this call, and `--no-wait` returns as soon as the revision is saved. Rover never waits for a review.
 - **FR49**: **Exit codes.**
@@ -361,7 +361,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
 
   > Saved revision `rev-c3…` to `inventory@p-101`. Routers running against the proposal's variant now serve it.
 
-  The help text for `revise` must say the same.
+  The help text for `revise` must say the same. When the status after the save differs from the status before, text output also says so, for example "The proposal moved from `approved` to `open`."
 - **FR51**: The JSON payload is:
 
   ```json
@@ -371,6 +371,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
       "proposal_id": "p-101",
       "graph_id": "inventory",
       "saved": true,
+      "status": "open",
       "revision_id": "rev-c3…",
       "base_revision_id": "rev-9f…",
       "subgraphs": ["products"],
@@ -388,7 +389,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
   }
   ```
 
-  `checks` and `launch` have FR20's shape. `waited_seconds` is `0` with `--no-wait`. `skipped_subgraphs[].source` is `graph_ref` or `introspection`, and the field is `[]` when nothing was skipped (FR40). `side_effects` is `[]` when nothing was saved. Every `side_effects` value is documented with the command.
+  `status` is the proposal's status after the save, read from GraphOS, and is the current status when nothing was saved. `checks` and `launch` have FR20's shape. `waited_seconds` is `0` with `--no-wait`. `skipped_subgraphs[].source` is `graph_ref` or `introspection`, and the field is `[]` when nothing was skipped (FR40). `side_effects` is `[]` when nothing was saved. `side_effects` is an open list: a command may gain values later, so consumers must ignore values they don't know. A save that changes the proposal's status, as FR45 describes, adds `status_changed`. Every `side_effects` value is documented with the command.
 
 ### 3.7 Updating from the source variant (goal 10)
 
@@ -424,6 +425,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
       "graph_id": "inventory",
       "source_variant": "current",
       "updated": true,
+      "status": "open",
       "revision_id": "rev-d4…",
       "base_revision_id": "rev-9f…",
       "is_merge": true,
@@ -443,14 +445,14 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
   }
   ```
 
-  `merged_subgraphs` lists every subgraph GraphOS's merge result changed. `resolved_subgraphs` lists those whose schemas the caller supplied. `checks` and `launch` have FR20's shape, and `side_effects` follows FR51.
+  `merged_subgraphs` lists every subgraph GraphOS's merge result changed. `resolved_subgraphs` lists those whose schemas the caller supplied. `status` is as FR51 defines it. `checks` and `launch` have FR20's shape, and `side_effects` follows FR51.
 
 - **FR103**: **Previewing.** With `--dry-run`, `rover proposal update` reports what an update would save and saves nothing. Rover reads GraphOS's merge result as FR52 describes and reports each subgraph the update would change, with a patch of that change, and every conflict as FR55 does. It makes no change to any proposal and has no side effect visible to anyone else, so the proposal's latest revision is unchanged, no checks run, and no reviewer is notified. It exits 0 when the merge is clean, whether or not there is anything to bring in, and 1 with the update-conflict error when there are conflicts, as without the option. In JSON, `data.updated` is `false` and `data.would_update` is `true` when an update would save a revision, and `false` otherwise. The text output says that nothing was saved and names the command to run without `--dry-run`. `--base-revision` is required, as FR52 requires, so the same command works with the option removed. `--dry-run` may be combined with `--write-merged`, which then writes the partial merges as FR56 describes. It can't be combined with schema inputs, because it saves nothing for them to resolve, and passing both is a usage error, reported before any request. The preview is a point in time: the source variant can change before the update runs, so the help text says an update may differ from its preview.
 
 ### 3.8 Editing the title and description (G4)
 
 - **FR60**: `rover proposal edit <PROPOSAL_REF>` accepts `--title <TITLE>` and `--description <TEXT>`. At least one is required. `--description` replaces the whole description with the given text, as FR30 describes it: plain text for reviewers, not parsed by Rover, not a patch, and never a schema change. Schema changes are saved with `revise`.
-- **FR61**: Title and description are separate changes in GraphOS. If one succeeds and the other fails, Rover reports which applied: `data.title_updated` and `data.description_updated` are booleans, `data.success` is `false`, the exit code is 1, and `error` describes the failed change. Re-running the command is safe: setting a field to its current value changes nothing.
+- **FR61**: Title and description are separate changes in GraphOS. If one succeeds and the other fails, Rover reports which applied: `data.updated_fields` lists the fields that changed, `title` and `description` today, and may name more later; `data.success` is `false`, the exit code is 1, and `error` describes the failed change. Re-running the command is safe: setting a field to its current value changes nothing.
 
   The JSON payload is:
 
@@ -459,8 +461,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
     "json_version": "1",
     "data": {
       "proposal_id": "p-101",
-      "title_updated": true,
-      "description_updated": false,
+      "updated_fields": ["title"],
       "url": "https://studio.apollographql.com/graph/inventory/proposal/p-101/home",
       "success": true
     },
@@ -483,7 +484,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
 - **FR64**: Setting the status the proposal already has changes nothing, exits 0, and reports `changed: false`.
 - **FR65**: Moving to `open` must state its side effect in text output and help text:
 
-  > `inventory@p-101` is open for feedback. GraphOS assigns the graph's default reviewers.
+  > `inventory@p-101` is open for feedback. GraphOS assigns the graph's default reviewers. To ask specific people, run `rover proposal reviewers update inventory@p-101`.
 
   JSON: `side_effects` contains `default_reviewers_assigned`.
 - **FR66**: The JSON payload is:
@@ -560,7 +561,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
 
 ### 3.12 Reviewing (G5, §5.1, §5.3)
 
-- **FR75**: `rover proposal review <PROPOSAL_REF> --revision <REVISION_ID>` requires exactly one of `--approve` or `--reject`, and accepts `--comment <TEXT>`. `--revision` is required.
+- **FR75**: `rover proposal review <PROPOSAL_REF> --revision <REVISION_ID>` requires exactly one of `--approve` or `--reject`, and accepts `--comment <TEXT>`: one free-text comment on the review as a whole. Comments on specific lines of a schema are deferred. `--revision` is required.
 - **FR76**: **Stale revision.** Immediately before submitting, Rover must read the proposal's latest revision. If it isn't `--revision`, Rover fails with the revision-out-of-date error, reason `stale_review` (§3.15), and records nothing:
 
   > `rev-9f…` is no longer the latest revision of `inventory@p-101`; `rev-b2…` is. Nothing was recorded. Review `rev-b2…` with `rover proposal describe inventory@p-101`, then pass `--revision rev-b2…`.
@@ -590,7 +591,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
 
   > Approved `rev-9f…` of `inventory@p-101` as Grace Hopper. The proposal is now approved.
 
-  or "The proposal needs more approvals before it's approved." The help text must say an approval is recorded as the credential owner's and counts toward the graph's required approvals.
+  or "The proposal needs more approvals before it's approved." The help text must say an approval is recorded as the credential owner's and counts toward the graph's required approvals. GraphOS doesn't expose the approvals a proposal has or needs, so the output leaves out the counts (`approvals` and `approvals_required`) until it does, and adds them then, as FR19 allows; it doesn't report `null`.
 - **FR84**: The JSON payload is:
 
   ```json
