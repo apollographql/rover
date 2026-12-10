@@ -56,12 +56,15 @@ jobs:
   # only `main` and merge queue branches. Everything in the merge queue has
   # been approved by a reviewer first, Renovate's updates included, since
   # they no longer merge on their own.
+  #
+  # Merge queue only: a push to main lands the exact commit the queue just
+  # tested, and that run exists only to refresh the build caches.
   client_credential_pairs:
     name: "Client-credential pair lifecycle"
     needs: [changes, run-smokes]
     if: >-
       ${{
-        github.event_name != 'pull_request'
+        github.event_name == 'merge_group'
         && needs.changes.outputs.code == 'true'
       }}
     runs-on: ubuntu-latest
@@ -157,7 +160,7 @@ jobs:
             needs.changes.outputs.code == 'true' && (
                  needs.calculate_correct_version_ranges.result == 'skipped'
               || needs['run-smokes'].result == 'skipped'
-              || (github.event_name != 'pull_request' && needs.client_credential_pairs.result == 'skipped')
+              || (github.event_name == 'merge_group' && needs.client_credential_pairs.result == 'skipped')
             )
           }}
         run: |
