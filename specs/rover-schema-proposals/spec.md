@@ -45,7 +45,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
   | `rover proposal describe <PROPOSAL_REF>` | reads | Reports one proposal: its status, latest revision, checks, reviews, and whether the source variant has moved. |
   | `rover proposal diff <PROPOSAL_REF>` | reads | Prints the proposal's schema changes as a patch. |
   | `rover proposal create <GRAPH_REF>` | writes | Creates a proposal from a source variant and saves your local subgraph schemas as its first revision. |
-  | `rover proposal revise <PROPOSAL_REF>` | writes | Saves your local subgraph schemas as a new revision, then waits for checks. The only command that saves schemas you wrote. |
+  | `rover proposal revise <PROPOSAL_REF>` | writes | Saves your local subgraph schemas as a new revision of an existing proposal, then waits for checks. |
   | `rover proposal update <PROPOSAL_REF>` | writes | Brings the source variant's newer changes into the proposal in GraphOS, as a merge revision GraphOS computes. Changes nothing on your disk unless you pass `--write-merged`. Takes your schemas only to resolve conflicts. With `--dry-run`, previews the update and saves nothing. |
   | `rover proposal edit <PROPOSAL_REF>` | writes | Changes the title or description. Never touches schemas, so it makes no revision and runs no checks. |
   | `rover proposal set-status <PROPOSAL_REF> <STATUS>` | writes | Moves the proposal between `draft`, `open`, and `closed`. |
@@ -53,7 +53,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
   | `rover proposal reviewers update <PROPOSAL_REF>` | writes | Changes who is asked to review. |
   | `rover proposal review <PROPOSAL_REF>` | writes | Records your approval or rejection of the latest revision. |
 
-  Each write command answers one question: whose schemas change, and where do they come from? `revise` saves schemas you wrote. `update` saves schemas GraphOS merged from the source variant. `edit`, `set-status`, `reviewers update`, and `review` change no schemas at all.
+  Each write command answers one question: whose schemas change, and where do they come from? `create` and `revise` save schemas you wrote, as a new proposal's first revision and as a new revision of an existing one. `update` saves schemas GraphOS merged from the source variant, plus any conflict resolutions you supply. `edit`, `set-status`, `reviewers update`, and `review` change no schemas at all.
 - **FR2**: `list`, `describe`, `diff`, `reviewers list`, and `update --dry-run` (FR103) must make no change to any proposal, review, reviewer list, or status, and must have no side effect visible to anyone else.
 - **FR3**: Each write command performs one kind of change. Creating a proposal includes saving its first revision, because a proposal never exists without changes. An update's resolved schemas are part of the merge it saves, not a separate change. Approving and rejecting are reachable only through `review`. No other command records a review.
 - **FR4**: Every command accepts the same authentication, profile, and output options as other Platform API commands, and `--format json`. Files follow Rover's existing conventions:
