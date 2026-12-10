@@ -1,9 +1,9 @@
 # Rover
 
 [![GitHub Release Downloads](https://shields.io/github/downloads/apollographql/rover/total.svg)](https://github.com/apollographql/rover/releases/latest)
-[![Unit/Integration Tests](https://github.com/apollographql/rover/actions/workflows/checks.yml/badge.svg)](https://github.com/apollographql/rover/actions/workflows/checks.yml)
-[![E2E Tests](https://github.com/apollographql/rover/actions/workflows/run-smokes-on-pr.yml/badge.svg)](https://github.com/apollographql/rover/actions/workflows/run-smokes-on-pr.yml)
-[![Command E2E Tests](https://github.com/apollographql/rover/actions/workflows/run-commands-e2e.yml/badge.svg)](https://github.com/apollographql/rover/actions/workflows/run-commands-e2e.yml)
+[![Unit/Integration Tests](https://img.shields.io/github/check-runs/apollographql/rover/main?nameFilter=Commit%20Checks%20Complete&label=Unit%2FIntegration%20Tests)](https://github.com/apollographql/rover/actions/workflows/checks.yml?query=event%3Amerge_group)
+[![E2E Tests](https://img.shields.io/github/check-runs/apollographql/rover/main?nameFilter=Smoke%20Tests%20Complete&label=E2E%20Tests)](https://github.com/apollographql/rover/actions/workflows/run-smokes-on-pr.yml?query=event%3Amerge_group)
+[![Command E2E Tests](https://img.shields.io/github/check-runs/apollographql/rover/main?nameFilter=Command%20E2E%20Complete&label=Command%20E2E%20Tests)](https://github.com/apollographql/rover/actions/workflows/run-commands-e2e.yml?query=event%3Amerge_group)
 
 This is the home of Rover, the new CLI for Apollo's suite of GraphQL developer productivity tools.
 

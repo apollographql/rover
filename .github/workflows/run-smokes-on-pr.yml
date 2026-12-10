@@ -124,7 +124,10 @@ jobs:
   # itself; this one exists so the whole workflow can be skipped for a
   # docs-only change without leaving a required check waiting forever.
   smoke_tests_complete:
-    name: Smoke Tests Complete
+    # Renamed on a push to main so that this name, on main's commit, belongs
+    # only to the merge queue run that tested it: the README badges read it
+    # there. Branch protection never looks at push runs, so it's unaffected.
+    name: ${{ github.event_name == 'push' && 'Smoke Tests Cache Build Complete' || 'Smoke Tests Complete' }}
     if: always()
     needs: [changes, calculate_correct_version_ranges, run-smokes, client_credential_pairs]
     runs-on: ubuntu-latest
