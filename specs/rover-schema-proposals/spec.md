@@ -79,10 +79,6 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
 
   > Showing 25 of 112 proposals. Pass `--offset 25` for more.
 
-  When `total_count` is `null`, the line reads:
-
-  > Showing 25 proposals. Pass `--offset 25` for more.
-
 - **FR11**: With no matching proposals, text output says so and the command exits 0:
 
   > Graph `inventory` has no proposals matching these filters.
@@ -259,7 +255,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
 
   > Nothing to propose: `products` already matches `inventory@current`. No proposal was created.
 
-- **FR32**: `--key <KEY>` is optional and makes `create` safe to retry. Rover passes it to GraphOS as the proposal's creation key. With it, Rover must first look up proposals on the same graph, from the same source variant, in status `draft`, `open`, or `approved`, whose creation key matches. If exactly one exists, Rover doesn't create another, reports `created: false`, and FR31 doesn't apply. It never saves over a revision someone else may have built on: if the given subgraphs already match the proposal's latest revision, nothing is saved (FR42); if the proposal still has only the revision it was created with, as after FR36's partial failure, the subgraphs are saved as its first revision; otherwise Rover saves nothing and fails with the revision-out-of-date error, reason `existing_proposal` (§3.15). `data` carries `proposal_id` and `latest_revision_id`, and the error says how to continue:
+- **FR32**: `--key <KEY>` is optional and makes `create` safe to retry. Rover passes it to GraphOS as the proposal's creation key. With it, Rover must first look up proposals on the same graph, from the same source variant, in status `draft`, `open`, or `approved`, whose creation key matches. If exactly one exists, Rover doesn't create another, reports `created: false`, and FR31 doesn't apply. It never saves over a revision someone else may have built on: if the given subgraphs already match the proposal's latest revision, nothing is saved (FR42); if the proposal still has only the revision it was created with, as after FR36's partial failure, the subgraphs are saved as its first revision; otherwise Rover saves nothing and fails with the revision-out-of-date error, reason `existing_proposal` (§3.15). `data` carries `proposal_id` and `revision_id`, and the error says how to continue:
 
   > `inventory@p-101` already exists for this key and has revisions. Nothing was saved. To save these schemas, run `rover proposal revise inventory@p-101 --base-revision rev-b2… …`.
 
@@ -339,7 +335,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
   The JSON error carries `base_revision_id`, `latest_revision_id`, and the newer revision's author as fields.
 - **FR44**: A save whose base revision GraphOS doesn't yet report as usable, as can happen just after a proposal is created, fails without saving, as an unclassified error whose message says to retry shortly; Rover first reads the revision once more. A save whose base revision is no longer the latest fails as FR43 describes.
 - **FR45**: A proposal in `closed` or `implemented` can't take a revision. Rover reports GraphOS's refusal with the status error of §3.15.
-- **FR46**: **Precedence.** `revise` checks in this order, and the first that applies decides the outcome: usage errors (FR41); the no-op (FR42); the concurrent revision (FR43); then GraphOS's refusals, including a base revision not yet usable (FR44) and a status that can't take a revision (FR45). A save whose subgraphs already match therefore exits 0 with `saved: false` even on a `closed` proposal, and `data.status` shows `closed`. `create` and `pull` follow the same order for their saves.
+- **FR46**: **Precedence.** `revise` checks in this order, and the first that applies decides the outcome: usage errors (FR41); the no-op (FR42); the concurrent revision (FR43); then GraphOS's refusals, including a base revision not yet usable (FR44) and a status that can't take a revision (FR45). A save whose subgraphs already match therefore reports `saved: false` and exits as FR49 describes for a no-op, even on a `closed` proposal, and `data.status` shows `closed`. `create` and `pull` follow the same order for their saves.
 - **FR47**: Rover must attach the same git context to the revision that `rover subgraph publish` attaches to a publish, detected the same way, so a reviewer can trace a revision to its commit.
 - **FR48**: **Waiting.** By default, after saving, Rover waits for the revision's composition and checks to finish, up to the checks timeout Rover already applies to `rover subgraph check`, and reports the final result. `--wait-timeout-seconds <N>` overrides the limit for this call, and `--no-wait` returns as soon as the revision is saved. Rover never waits for a review.
 - **FR49**: **Exit codes.**
@@ -654,7 +650,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
 - **FR99**: FR18 depends on the public Platform API reporting a proposal's requested reviewers (§7). Until it does, `describe`'s output has no `requested_reviewers` field and no requested-reviewers section in text output. The field is left out, not set to `null`, and Rover doesn't advertise it. This doesn't hold back any other part of `describe`.
 - **FR100**: §3.7 depends on the public Platform API exposing GraphOS's proposal merge (§7). Until it does, Rover doesn't ship `pull`, FR16 keeps the Studio wording, and FR23 drops its last sentence. `pull` ships on its own once the dependency lands, per PRD §7.
 - **FR101**: `--key` (FR32–FR34) depends on the public Platform API storing a creation key on a proposal and filtering proposals by it (§7). Until it does, `create` has no `--key` option, its JSON payload has no `key` field (left out, not `null`), and its help text says that a retried `create` can create a duplicate proposal, so a caller should keep the proposal ID from the first run. FR36's message drops its hint to re-run with `--key`. The `ambiguous_key` reason ships with `--key`.
-- **FR102**: FR62's named variant and `describe`'s `implementation_variant` depend on the public Platform API exposing the graph's implementation variant (§7). Until it does, FR62's `implemented` message makes no request and uses this generic form, and `describe` leaves `implementation_variant` out rather than setting it to `null`:
+- **FR102**: FR62's named variant and `describe`'s `implementation_variant` depend on the public Platform API exposing the graph's implementation variant (§7). Until it does, FR62's `implemented` message makes no request and uses this generic form, and `describe` reports `implementation_variant` as `null`, so its shape doesn't change when the dependency lands:
 
   > Rover can't set a proposal to `implemented`. GraphOS sets it when the proposal's changes are published to the graph's implementation variant, which is the proposal's source variant unless the graph sets another. To publish them, run `rover subgraph publish <GRAPH_ID>@<VARIANT> --name <SUBGRAPH> --schema <PATH>` against that variant.
 
