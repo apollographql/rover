@@ -28,6 +28,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
 - **Checks**: the composition and schema checks GraphOS runs on a revision after it's saved. Their **check state** is exactly one of `passed`, `failed`, `pending` (still running), or `not_run` (GraphOS reports no check for the revision). Each individual **check task** also has a state, one of `passed`, `failed`, `pending`, or `blocked` (a task it depends on failed).
 - **Status**: one of `draft`, `open`, `approved`, `closed`, `implemented`. A **settable status** is one a client may request: `draft`, `open`, `closed`. GraphOS alone sets `approved` and `implemented`.
 - **Decision**: a review's outcome, `approved` or `not_approved`.
+- **Match**: two schemas match when they define the same schema, ignoring comments, whitespace, commas, and other formatting. Descriptions and the content of every definition count. Reordering definitions counts as a change. Two routing URLs match when they are equal as written. If either schema can't be parsed, the comparison is of the text alone, with line endings and one trailing newline normalized. A comment-only or formatting-only edit is therefore a no-op, and the saved revision keeps its earlier comments.
 - **Creation key**: a caller-chosen string, stored by GraphOS on the proposal, that identifies it across retries of `create` (§3.5).
 
 ---
@@ -43,7 +44,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
   | `rover proposal list <GRAPH_ID>` | reads | Lists a graph's proposals. |
   | `rover proposal describe <PROPOSAL_REF>` | reads | Reports one proposal: its status, latest revision, checks, reviews, and whether the source variant has moved. |
   | `rover proposal diff <PROPOSAL_REF>` | reads | Prints the proposal's schema changes as a patch. |
-  | `rover proposal create <GRAPH_REF>` | writes | Creates a proposal from a source variant, with its first revision. |
+  | `rover proposal create <GRAPH_REF>` | writes | Creates a proposal from a source variant and saves your local subgraph schemas as its first revision. |
   | `rover proposal revise <PROPOSAL_REF>` | writes | Saves your local subgraph schemas as a new revision, then waits for checks. The only command that saves schemas you wrote. |
   | `rover proposal update <PROPOSAL_REF>` | writes | Brings the source variant's newer changes into the proposal in GraphOS, as a merge revision GraphOS computes. Changes nothing on your disk unless you pass `--write-merged`. Takes your schemas only to resolve conflicts. With `--dry-run`, previews the update and saves nothing. |
   | `rover proposal edit <PROPOSAL_REF>` | writes | Changes the title or description. Never touches schemas, so it makes no revision and runs no checks. |
@@ -58,7 +59,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
 - **FR4**: Every command accepts the same authentication, profile, and output options as other Platform API commands, and `--format json`. Files follow Rover's existing conventions:
   - **Output:** every command writes its output, text or JSON, to stdout, or to the file named by the global `--output <PATH>` option. With `--output`, stdout stays empty and stderr gets Rover's usual confirmation line. No proposal command has its own output-file option.
   - **Input:** every option that reads a file takes a path, or `-` to read stdin, as `rover subgraph publish --schema` and `rover supergraph compose --config` do. At most one option in an invocation may read stdin; passing `-` to two is a usage error. An unreadable input file is a usage error, reported before any request.
-- **FR5**: `<GRAPH_REF>` in `create` is `<GRAPH_ID>@<VARIANT>` and names the source variant. If the variant is omitted, Rover uses `current`, as it does for every other graph reference.
+- **FR5**: `<GRAPH_REF>` in `create` is `<GRAPH_ID>@<VARIANT>` and names the source variant. If the variant is omitted, Rover uses `current`, as it does for every other graph reference. When the variant is omitted, text output states the variant Rover used, for example `Using source variant inventory@current.`, and `data.source_variant` carries it.
 - **FR6**: A `<PROPOSAL_REF>` whose part after `@` doesn't start with `p-` is a usage error, rejected before any request, with this text:
 
   > `inventory@current` isn't a proposal reference. Pass the proposal's ID, for example `inventory@p-101`. Run `rover proposal list inventory` to find it.
@@ -251,7 +252,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
 
 - **FR29**: `rover proposal create <GRAPH_REF> --title <TITLE>` must create a draft proposal from the source variant, save the given subgraph schemas as its first revision, and report the proposal's ID, status, and Studio link along with the revision's outcome. `--title` is required. The subgraphs to save are required, in the same two forms `revise` takes (FR39): `--name`/`--schema`/`--routing-url` for one subgraph, or `--config` with optional `--subgraph` for several. FR40's eligibility rules and FR41's usage errors apply. There's no base revision to name. `--summary <TEXT>` is optional and defaults to the title.
 - **FR30**: `--description <TEXT>` is optional. The description is human text explaining the proposal to reviewers, shown in Studio. Rover doesn't parse it, and it doesn't change any schema. The only input `create` reads from stdin is a schema or config (`--schema -` or `--config -`, FR4).
-- **FR31**: **Nothing to propose.** Before creating anything, Rover must compare the subgraphs being saved with the source variant. If every one already matches in schema and routing URL, Rover creates no proposal and fails with the subgraph-input-doesn't-apply error, reason `no_changes` (§3.15):
+- **FR31**: **Nothing to propose.** Before creating anything, Rover must compare the subgraphs being saved with the source variant. If every one already matches in schema and routing URL (§2), Rover creates no proposal and fails with the subgraph-input-doesn't-apply error, reason `no_changes` (§3.15):
 
   > Nothing to propose: `products` already matches `inventory@current`. No proposal was created.
 
@@ -324,7 +325,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
   - a `--subgraph` name that isn't in the config, or that isn't eligible;
   - a config with no eligible subgraph left to save;
   - an unreadable schema or config file, or `-` passed to more than one option (FR4).
-- **FR42**: **No-op.** If every subgraph being saved already matches the latest revision in schema and routing URL, Rover must save nothing and report `saved: false` with the latest revision's ID and check state, whether or not the latest revision is the base revision. Only the subgraphs being saved are compared. Text output:
+- **FR42**: **No-op.** If every subgraph being saved already matches the latest revision in schema and routing URL (§2), Rover must save nothing and report `saved: false` with the latest revision's ID and check state, whether or not the latest revision is the base revision. Only the subgraphs being saved are compared. Text output:
 
   > No changes to save: `products` already matches the latest revision (`rev-9f…`) of `inventory@p-101`.
 
@@ -402,6 +403,10 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
 - **FR58**: Waiting, exit codes, side effects, and git context work as for `revise` (FR47–FR50), applied to the merge revision. The side-effect text is:
 
   > Saved merge revision `rev-d4…` to `inventory@p-101`, bringing in changes from `inventory@current`. Routers running against the proposal's variant now serve it.
+
+  Text output also says the caller's local files were not changed and names the command to refresh them:
+
+  > Your local files were not changed. Run `rover subgraph fetch inventory@p-101` to update them.
 
 - **FR59**: The JSON payload is:
 
