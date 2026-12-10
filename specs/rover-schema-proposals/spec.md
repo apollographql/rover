@@ -131,7 +131,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
 
 - **FR17**: Each review is reported with its reviewer, decision, the revision ID it was given against (`null` when GraphOS no longer reports it), whether it's for the latest revision (`false` when the revision ID is `null`), whether GraphOS has dismissed it, its comment if any, and its time.
 - **FR18**: Each requested reviewer is reported with their ID, name, and whether they've reviewed the latest revision. Requested reviewers include the graph's default reviewers that GraphOS assigned when the proposal was opened. A requested reviewer who hasn't reviewed is reported with `reviewed_latest_revision: false`, so a caller can see who still needs to review.
-- **FR19**: Implementation is reported as `implementation.state` — `none`, `partial`, or `full` — and a list of implemented changes, each with its subgraph, its diff type (lowercased, for example `add_field`), the schema coordinate or value it applies to, and the launch ID that implemented it, for example `{ "subgraph": "products", "type": "add_field", "coordinate": "Product.weight", "launch_id": "l-80…" }`. These use a different shape from `latest_revision.changes` because GraphOS reports them differently. This ships with `describe` in its first release (PRD §7), so implementation is never missing from `describe`'s output in any release. The only field `describe` may gain after its first release is `requested_reviewers` (FR99), and only as an addition.
+- **FR19**: Implementation is reported as `implementation.state` — `none`, `partial`, or `full` — and a list of implemented changes, each with its subgraph, its diff type (lowercased, for example `add_field`), the schema coordinate or value it applies to, and the launch ID that implemented it, for example `{ "subgraph": "products", "type": "add_field", "coordinate": "Product.weight", "launch_id": "l-80…" }`. These use a different shape from `latest_revision.changes` because GraphOS reports them differently. This ships with `describe` in its first release (PRD §7), so implementation is never missing from `describe`'s output in any release. The only fields `describe` may gain after its first release are `requested_reviewers` (FR99) and `implementation_variant` (FR102), and only as additions.
 - **FR20**: The JSON payload is:
 
   ```json
@@ -213,9 +213,15 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
 
   > `products` routing URL: `https://old…` → `https://new…`
 
-- **FR26**: When the proposal changes nothing in the subgraphs being diffed, stdout is empty, stderr says so, and the command exits 0:
+- **FR26**: When the proposal changes nothing in the subgraphs being diffed, stdout is empty, stderr says so, and the command exits 0. With `--subgraph`, stderr names every subgraph that was named, on one line:
 
-  > `inventory@p-101` (revision `rev-9f…`) doesn't change `products`.
+  > `inventory@p-101` (revision `rev-9f…`) doesn't change `products`, `reviews`.
+
+  With no `--subgraph`, it says:
+
+  > `inventory@p-101` (revision `rev-9f…`) doesn't change any subgraph.
+
+  When some of the subgraphs named with `--subgraph` change and others don't, stdout carries the patch for those that do, and stderr names the ones that don't on one line in the same form.
 
   A `--subgraph` that's in neither the proposal nor the source variant fails with the subgraph-not-found error (§3.15) and prints no patch.
 - **FR27**: `diff` prints full patches with no cap. It's the explicit request for full content, the way `rover subgraph fetch` is. Its help text says so and suggests `--subgraph` to narrow the output, and `describe` stays the summary (FR15).
@@ -246,7 +252,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
   }
   ```
 
-  `change` is `modified`, `added`, `removed`, or `unchanged`. `unchanged` appears only for subgraphs named with `--subgraph`. `routing_url` is `{ "from": …, "to": … }` when the URL changed, otherwise `null`. `base` is always `source_variant_current` in this spec. The field exists so a later release can diff against the branch point without changing the shape. With `--format json --output <PATH>`, this payload is written to the file, as for any other command.
+  `change` is `modified`, `added`, `removed`, or `unchanged`. `unchanged` appears for every subgraph named with `--subgraph` that the proposal doesn't change, so a caller never has to infer it from absence. `routing_url` is `{ "from": …, "to": … }` when the URL changed, otherwise `null`. `base` is always `source_variant_current` in this spec. The field exists so a later release can diff against the branch point without changing the shape. With `--format json --output <PATH>`, this payload is written to the file, as for any other command.
 
 ### 3.5 Creating a proposal (G2, §5.4)
 
@@ -262,7 +268,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
 
   If none exists, Rover creates one with the key. If more than one exists, Rover fails with the proposal-lookup error, reason `ambiguous_key` (§3.15), listing their IDs and creates nothing.
 - **FR33**: A key is 1–200 characters with no line breaks; anything else is a usage error. It isn't part of the description, and `edit` never shows or changes it.
-- **FR34**: Without `--key`, `create` always creates a new proposal. Its help text must say so and name `--key` as the way to make retries safe, suggesting the pull request URL as a key for CI.
+- **FR34**: Without `--key`, `create` always creates a new proposal. `--key` is required for idempotency: once the API change behind FR101 lands, a retried `create` is safe only when the same key is passed. Its help text must say so and name `--key` as the way to make retries safe, suggesting the pull request URL as a key for CI.
 - **FR35**: A new proposal starts in `draft`, and `create` doesn't open it for feedback. Opening is a separate, visible step (§3.9).
 - **FR36**: **Partial failure.** Creating the proposal and saving its first revision are two separate changes in GraphOS. If the proposal is created but the save fails, the command exits 1 with the save's error. The output still carries `proposal_id`, `created: true`, `saved: false`, and the proposal's latest revision ID, and the error says how to finish:
 
@@ -658,7 +664,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
 - **FR99**: FR18 depends on the public Platform API reporting a proposal's requested reviewers (§7). Until it does, `describe`'s output has no `requested_reviewers` field and no requested-reviewers section in text output. The field is left out, not set to `null`, and Rover doesn't advertise it. This doesn't hold back any other part of `describe`.
 - **FR100**: §3.7 depends on the public Platform API exposing GraphOS's proposal merge (§7). Until it does, Rover doesn't ship `update`, FR16 keeps the Studio wording, and FR23 drops its last sentence. `update` ships on its own once the dependency lands, per PRD §7.
 - **FR101**: `--key` (FR32–FR34) depends on the public Platform API storing a creation key on a proposal and filtering proposals by it (§7). Until it does, `create` has no `--key` option, its JSON payload has no `key` field (left out, not `null`), and its help text says that a retried `create` can create a duplicate proposal, so a caller should keep the proposal ID from the first run. FR36's message drops its hint to re-run with `--key`. The `ambiguous_key` reason ships with `--key`.
-- **FR102**: FR62's named variant and `describe`'s `implementation_variant` depend on the public Platform API exposing the graph's implementation variant (§7). Until it does, FR62's `implemented` message makes no request and uses this generic form, and `describe` reports `implementation_variant` as `null`, so its shape doesn't change when the dependency lands:
+- **FR102**: FR62's named variant and `describe`'s `implementation_variant` depend on the public Platform API exposing the graph's implementation variant (§7). Until it does, FR62's `implemented` message makes no request and uses this generic form, and `describe` has no `implementation_variant` field. The field is left out, not set to `null`, and Rover doesn't advertise it. It's added when the dependency lands, as FR19 allows:
 
   > Rover can't set a proposal to `implemented`. GraphOS sets it when the proposal's changes are published to the graph's implementation variant, which is the proposal's source variant unless the graph sets another. To publish them, run `rover subgraph publish <GRAPH_ID>@<VARIANT> --name <SUBGRAPH> --schema <PATH>` against that variant.
 
