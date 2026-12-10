@@ -4,7 +4,7 @@
 
 ## 1. Purpose and scope
 
-This spec defines the observable contract for working with GraphOS schema proposals from Rover: listing and describing proposals, creating them, saving revisions from local schema files, changing their status, title, and description, managing reviewers, reviewing, and syncing with the source variant. It covers PRD goals 1–10 and every agent requirement in PRD §5. Comments (PRD §7, "Later, if wanted") are out of scope.
+This spec defines the observable contract for working with GraphOS schema proposals from Rover: listing and describing proposals, creating them, saving revisions from local schema files, changing their status, title, and description, managing reviewers, reviewing, and pulling the source variant's changes in. It covers PRD goals 1–10 and every agent requirement in PRD §5. Comments (PRD §7, "Later, if wanted") are out of scope.
 
 It describes what Rover must do under which conditions and the exact user-facing surface involved: commands, arguments, options, message text, JSON fields, exit codes, and error classes. It does not describe how any of it is built.
 
@@ -38,22 +38,23 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
 
 - **FR1**: The noun is `proposal`. Rover must provide these commands:
 
-  | Command | Reads or writes |
-  |---|---|
-  | `rover proposal list <GRAPH_ID>` | reads |
-  | `rover proposal describe <PROPOSAL_REF>` | reads |
-  | `rover proposal diff <PROPOSAL_REF>` | reads |
-  | `rover proposal create <GRAPH_REF>` | writes |
-  | `rover proposal revise <PROPOSAL_REF>` | writes |
-  | `rover proposal sync <PROPOSAL_REF>` | writes |
-  | `rover proposal edit <PROPOSAL_REF>` | writes |
-  | `rover proposal set-status <PROPOSAL_REF> <STATUS>` | writes |
-  | `rover proposal reviewers list <GRAPH_ID>` | reads |
-  | `rover proposal reviewers update <PROPOSAL_REF>` | writes |
-  | `rover proposal review <PROPOSAL_REF>` | writes |
+  | Command | Reads or writes | What it does |
+  |---|---|---|
+  | `rover proposal list <GRAPH_ID>` | reads | Lists a graph's proposals. |
+  | `rover proposal describe <PROPOSAL_REF>` | reads | Reports one proposal: its status, latest revision, checks, reviews, and whether the source variant has moved. |
+  | `rover proposal diff <PROPOSAL_REF>` | reads | Prints the proposal's schema changes as a patch. |
+  | `rover proposal create <GRAPH_REF>` | writes | Creates a proposal from a source variant, with its first revision. |
+  | `rover proposal revise <PROPOSAL_REF>` | writes | Saves your local subgraph schemas as a new revision, then waits for checks. The only command that saves schemas you wrote. |
+  | `rover proposal pull <PROPOSAL_REF>` | writes | Brings the source variant's newer changes into the proposal in GraphOS, as a merge revision GraphOS computes. Changes nothing on your disk unless you pass `--write-merged`. Takes your schemas only to resolve conflicts. |
+  | `rover proposal edit <PROPOSAL_REF>` | writes | Changes the title or description. Never touches schemas, so it makes no revision and runs no checks. |
+  | `rover proposal set-status <PROPOSAL_REF> <STATUS>` | writes | Moves the proposal between `draft`, `open`, and `closed`. |
+  | `rover proposal reviewers list <GRAPH_ID>` | reads | Finds the reviewer IDs you can request. |
+  | `rover proposal reviewers update <PROPOSAL_REF>` | writes | Changes who is asked to review. |
+  | `rover proposal review <PROPOSAL_REF>` | writes | Records your approval or rejection of the latest revision. |
 
+  Each write command answers one question: whose schemas change, and where do they come from? `revise` saves schemas you wrote. `pull` saves schemas GraphOS merged from the source variant. `edit`, `set-status`, `reviewers update`, and `review` change no schemas at all.
 - **FR2**: `list`, `describe`, `diff`, and `reviewers list` must make no change to any proposal, review, reviewer list, or status, and must have no side effect visible to anyone else.
-- **FR3**: Each write command performs one kind of change. Creating a proposal includes saving its first revision, because a proposal never exists without changes. A sync's resolved schemas are part of the merge it saves, not a separate change. Approving and rejecting are reachable only through `review`. No other command records a review.
+- **FR3**: Each write command performs one kind of change. Creating a proposal includes saving its first revision, because a proposal never exists without changes. A pull's resolved schemas are part of the merge it saves, not a separate change. Approving and rejecting are reachable only through `review`. No other command records a review.
 - **FR4**: Every command accepts the same authentication, profile, and output options as other Platform API commands, and `--format json`. Files follow Rover's existing conventions:
   - **Output:** every command writes its output, text or JSON, to stdout, or to the file named by the global `--output <PATH>` option. With `--output`, stdout stays empty and stderr gets Rover's usual confirmation line. No proposal command has its own output-file option.
   - **Input:** every option that reads a file takes a path, or `-` to read stdin, as `rover subgraph publish --schema` and `rover supergraph compose --config` do. At most one option in an invocation may read stdin; passing `-` to two is a usage error. An unreadable input file is a usage error, reported before any request.
@@ -127,9 +128,9 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
 
 - **FR16**: `source_variant_changed` is `true` or `false` for a proposal created on or after 2024-11-15, and `null` for one created before, because GraphOS doesn't track it for those. Text output renders `null` as `Unknown (proposal predates upstream-change tracking)`, never as `No`. When it's `true`, text output adds:
 
-  > The source variant has changed since this proposal was created. Run `rover proposal sync inventory@p-101 --base-revision rev-9f…` to bring the changes in before saving another revision.
+  > The source variant has changed since this proposal was created. Run `rover proposal pull inventory@p-101 --base-revision rev-9f…` to bring the changes in before saving another revision.
 
-  Until `sync` ships (FR100), the message instead says to pull the changes in GraphOS Studio.
+  Until `pull` ships (FR100), the message instead says to pull the changes in GraphOS Studio.
 
 - **FR17**: Each review is reported with its reviewer, decision, the revision ID it was given against (`null` when GraphOS no longer reports it), whether it's for the latest revision (`false` when the revision ID is `null`), whether GraphOS has dismissed it, its comment if any, and its time.
 - **FR18**: Each requested reviewer is reported with their ID, name, and whether they've reviewed the latest revision. Requested reviewers include the graph's default reviewers that GraphOS assigned when the proposal was opened. A requested reviewer who hasn't reviewed is reported with `reviewed_latest_revision: false`, so a caller can see who still needs to review.
@@ -208,7 +209,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
   The patch is in the standard unified diff format, with one leading path component (`a/`, `b/`) to strip. An added subgraph is diffed from `/dev/null` and a removed one to `/dev/null`. It must apply with standard patch tooling in a directory holding each subgraph's schema as `<NAME>.graphql`. Everything else goes to stderr, so the output is always a valid patch, and it never contains color codes outside an interactive terminal.
 - **FR23**: The base is the source variant as it is now, not as it was when the proposal branched. When `source_variant_changed` (FR16) is `true` or `null`, Rover must warn on stderr:
 
-  > The source variant has changed since this proposal was created, or Rover can't tell whether it has. This diff includes those changes, shown as if the proposal had reverted them. Run `rover proposal sync` first for a diff of only the proposal's changes.
+  > The source variant has changed since this proposal was created, or Rover can't tell whether it has. This diff includes those changes, shown as if the proposal had reverted them. Run `rover proposal pull` first for a diff of only the proposal's changes.
 
 - **FR24**: The diff reflects exactly one revision, reported as `revision_id`. If a new revision is saved while Rover is reading, Rover reads again once. If the latest revision changes again, Rover fails with the concurrent-revision error and prints no patch. A caller who reviews a diff can then pass its `revision_id` to `review --revision`, knowing it's the revision they read.
 - **FR25**: A routing-URL change isn't part of the patch. Text output reports it on stderr:
@@ -313,7 +314,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
     - **One subgraph:** `--name <SUBGRAPH>` and `--schema <PATH>`, with optional `--routing-url <URL>`, taken exactly as `rover subgraph publish` takes them. `--schema` takes a path or `-` for stdin (FR4).
     - **Several subgraphs:** `--config <SUPERGRAPH_CONFIG>`, a supergraph config file read exactly as `rover supergraph compose` reads it, including environment-variable expansion and `-` for stdin (FR4). Relative `schema.file` paths resolve against the config file's directory, or the working directory when the config is read from stdin, as they do for `supergraph compose`. `--subgraph <NAME>`, repeatable, limits the save to those subgraphs; without it, every eligible subgraph in the file is saved (FR40).
 
-  A subgraph the save doesn't include keeps its schema from the base revision. `revise`, `create`, and `sync` have no option for a revision identifier; the git context (FR47) identifies the commit.
+  A subgraph the save doesn't include keeps its schema from the base revision. `revise`, `create`, and `pull` have no option for a revision identifier; the git context (FR47) identifies the commit.
 - **FR40**: With `--config`, a subgraph is eligible when its schema comes from a local file (`schema.file`) or inline SDL (`schema.sdl`). Each eligible subgraph's `routing_url` is saved with it. Without a `routing_url`, the subgraph keeps the routing URL it has in the proposal. A subgraph whose schema comes from a graph ref or from introspecting a running subgraph isn't eligible and is skipped. Rover reports each skipped subgraph on stderr and in `data.skipped_subgraphs`:
 
   > Skipped `reviews`: its schema comes from `inventory@current`, not a local file. Only local schemas are saved to a proposal.
@@ -338,7 +339,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
   The JSON error carries `base_revision_id`, `latest_revision_id`, and the newer revision's author as fields.
 - **FR44**: A save whose base revision GraphOS doesn't yet report as usable, as can happen just after a proposal is created, fails without saving, as an unclassified error whose message says to retry shortly; Rover first reads the revision once more. A save whose base revision is no longer the latest fails as FR43 describes.
 - **FR45**: A proposal in `closed` or `implemented` can't take a revision. Rover reports GraphOS's refusal with the status error of §3.15.
-- **FR46**: **Precedence.** `revise` checks in this order, and the first that applies decides the outcome: usage errors (FR41); the no-op (FR42); the concurrent revision (FR43); then GraphOS's refusals, including a base revision not yet usable (FR44) and a status that can't take a revision (FR45). A save whose subgraphs already match therefore exits 0 with `saved: false` even on a `closed` proposal, and `data.status` shows `closed`. `create` and `sync` follow the same order for their saves.
+- **FR46**: **Precedence.** `revise` checks in this order, and the first that applies decides the outcome: usage errors (FR41); the no-op (FR42); the concurrent revision (FR43); then GraphOS's refusals, including a base revision not yet usable (FR44) and a status that can't take a revision (FR45). A save whose subgraphs already match therefore exits 0 with `saved: false` even on a `closed` proposal, and `data.status` shows `closed`. `create` and `pull` follow the same order for their saves.
 - **FR47**: Rover must attach the same git context to the revision that `rover subgraph publish` attaches to a publish, detected the same way, so a reviewer can trace a revision to its commit.
 - **FR48**: **Waiting.** By default, after saving, Rover waits for the revision's composition and checks to finish, up to the checks timeout Rover already applies to `rover subgraph check`, and reports the final result. `--wait-timeout-seconds <N>` overrides the limit for this call, and `--no-wait` returns as soon as the revision is saved. Rover never waits for a review.
 - **FR49**: **Exit codes.**
@@ -386,22 +387,22 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
 
   `checks` and `launch` have FR20's shape. `waited_seconds` is `0` with `--no-wait`. `skipped_subgraphs[].source` is `graph_ref` or `introspection`, and the field is `[]` when nothing was skipped (FR40). `side_effects` is `[]` when nothing was saved. Every `side_effects` value is documented with the command.
 
-### 3.7 Syncing with the source variant (goal 10)
+### 3.7 Pulling from the source variant (goal 10)
 
-- **FR52**: `rover proposal sync <PROPOSAL_REF> --base-revision <REVISION_ID>` must bring the source variant's changes since the proposal's merge base into the proposal, as Studio's Pull changes and Save merge do. Rover reads GraphOS's merge result, a three-way merge of the proposal's current schemas, the source variant's current schemas, and the merge base, and saves the merged schemas as a merge revision. Rover never merges schemas itself. `--summary <TEXT>` is optional and defaults to `Sync with <GRAPH_ID>@<SOURCE_VARIANT>`.
-- **FR53**: **Already up to date.** If GraphOS reports nothing to bring in, Rover saves nothing, reports `synced: false`, and exits 0:
+- **FR52**: `rover proposal pull <PROPOSAL_REF> --base-revision <REVISION_ID>` must bring the source variant's changes since the proposal's merge base into the proposal, as Studio's Pull changes and Save merge do. Rover reads GraphOS's merge result, a three-way merge of the proposal's current schemas, the source variant's current schemas, and the merge base, and saves the merged schemas as a merge revision. Rover never merges schemas itself. `--summary <TEXT>` is optional and defaults to `Pull from <GRAPH_ID>@<SOURCE_VARIANT>`.
+- **FR53**: **Already up to date.** If GraphOS reports nothing to bring in, Rover saves nothing, reports `pulled: false`, and exits 0:
 
   > `inventory@p-101` is already up to date with `inventory@current`.
 
   Rover asks GraphOS even when `source_variant_changed` (FR16) is `false` or `null`; GraphOS decides, not the flag.
 - **FR54**: The base revision and status rules of `revise` apply: FR43's concurrent-revision error, with the same no-retry rule, and FR45's refusal of a `closed` or `implemented` proposal.
-- **FR55**: **Conflicts.** If GraphOS's merge result reports conflicts, Rover saves nothing and fails with the sync-conflict error (§3.15). The error lists each conflict GraphOS reports, with its subgraph, schema coordinate, and message, and says how to resolve them:
+- **FR55**: **Conflicts.** If GraphOS's merge result reports conflicts, Rover saves nothing and fails with the pull-conflict error (§3.15). The error lists each conflict GraphOS reports, with its subgraph, schema coordinate, and message, and says how to resolve them:
 
-  > `products` has 2 conflicts between `inventory@p-101` and `inventory@current`: `Product.weight`: <GraphOS's message>; `Product.dimensions`: <GraphOS's message>. Nothing was saved. Resolve them and pass the result: `rover proposal sync inventory@p-101 --base-revision rev-9f… --name products --schema <PATH>`. To start from GraphOS's partial merge, add `--write-merged <DIR>`.
+  > `products` has 2 conflicts between `inventory@p-101` and `inventory@current`: `Product.weight`: <GraphOS's message>; `Product.dimensions`: <GraphOS's message>. Nothing was saved. Resolve them and pass the result: `rover proposal pull inventory@p-101 --base-revision rev-9f… --name products --schema <PATH>`. To start from GraphOS's partial merge, add `--write-merged <DIR>`.
 
   `data.conflicts` is a list of `{ "subgraph", "coordinate", "message" }`. `coordinate` is `null` when GraphOS reports no location.
-- **FR56**: **Starting a resolution.** With `--write-merged <DIR>`, Rover saves nothing. It writes GraphOS's partial merge for each conflicting subgraph to `<DIR>/<NAME>.graphql`, creating the directory if needed, and reports the conflicts as FR55 does, with each file's path in `data.written_files`. It exits 1 with the sync-conflict error when there are conflicts, and 0 with `synced: false` when there are none. A file that already exists is a usage error, reported before anything is written, unless `--force` is given, so a caller's edited schemas aren't overwritten. The caller edits the files and passes them back as FR57 describes.
-- **FR57**: **Resolutions.** A caller resolves conflicts by passing schemas in `revise`'s two forms (FR39): `--name`/`--schema`/`--routing-url` for one subgraph, or `--config` with `--subgraph` for several. FR40's eligibility rules and FR41's usage errors apply. A supplied schema replaces GraphOS's partial merge for that subgraph. A schema is accepted only for a subgraph GraphOS reports in conflict. A schema for any other subgraph is refused with the subgraph-input-doesn't-apply error, reason `not_in_conflict` (§3.15), and nothing is saved, so `sync` can't be used to make proposal changes that skip `revise`. If some conflicts are left unresolved, FR55's error is reported again for just those, and nothing is saved.
+- **FR56**: **Starting a resolution.** With `--write-merged <DIR>`, Rover saves nothing. It writes GraphOS's partial merge for each conflicting subgraph to `<DIR>/<NAME>.graphql`, creating the directory if needed, and reports the conflicts as FR55 does, with each file's path in `data.written_files`. It exits 1 with the pull-conflict error when there are conflicts, and 0 with `pulled: false` when there are none. A file that already exists is a usage error, reported before anything is written, unless `--force` is given, so a caller's edited schemas aren't overwritten. The caller edits the files and passes them back as FR57 describes.
+- **FR57**: **Resolutions.** A caller resolves conflicts by passing schemas in `revise`'s two forms (FR39): `--name`/`--schema`/`--routing-url` for one subgraph, or `--config` with `--subgraph` for several. FR40's eligibility rules and FR41's usage errors apply. A supplied schema replaces GraphOS's partial merge for that subgraph. A schema is accepted only for a subgraph GraphOS reports in conflict. A schema for any other subgraph is refused with the subgraph-input-doesn't-apply error, reason `not_in_conflict` (§3.15), and nothing is saved, so `pull` can't be used to make proposal changes that skip `revise`. If some conflicts are left unresolved, FR55's error is reported again for just those, and nothing is saved.
 - **FR58**: Waiting, exit codes, side effects, and git context work as for `revise` (FR47–FR50), applied to the merge revision. The side-effect text is:
 
   > Saved merge revision `rev-d4…` to `inventory@p-101`, bringing in changes from `inventory@current`. Routers running against the proposal's variant now serve it.
@@ -415,7 +416,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
       "proposal_id": "p-101",
       "graph_id": "inventory",
       "source_variant": "current",
-      "synced": true,
+      "pulled": true,
       "revision_id": "rev-d4…",
       "base_revision_id": "rev-9f…",
       "is_merge": true,
@@ -626,7 +627,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
   | Proposal lookup | new | `not_found`; `ambiguous_key` (FR32) |
   | Revision out of date | new | `concurrent_revision` † (FR43); `existing_proposal` (FR32); `stale_review` (FR76) |
   | Status can't take this action | new | none † (FR45, FR63); also FR62's refusals of `approved` and `implemented` |
-  | Sync conflict | new | none (FR55) |
+  | Pull conflict | new | none (FR55) |
   | Subgraph input doesn't apply | new | `no_changes` (FR31); `not_in_conflict` (FR57) |
 
   A plan that doesn't include proposals is refused by GraphOS as an ordinary permission error and is reported as E033 `permission_denied` with GraphOS's message. A refusal to create a proposal from a monograph or contract variant is reported unclassified. A GraphOS refusal Rover can't classify is reported as Rover reports any other GraphOS error, with GraphOS's message unchanged and no proposal-specific code. E062's documentation is generalized to cover any action that needs an explicit confirmation, not only `auth grants revoke`.
@@ -649,9 +650,9 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
 
 ### 3.17 Availability while an API dependency is open
 
-- **FR98**: A release must not advertise in `--help` or documentation any command, option, or field from this spec that it doesn't implement. PRD §7's sequencing applies. The first release ships `list`, `describe`, `diff`, `create`, and `revise` (§3.2–§3.6), with §3.13–§3.16 for those commands. The second ships `edit`, `set-status`, `reviewers list`, `reviewers update`, and `review` (§3.8–§3.12). `sync` (§3.7) ships when FR100's dependency lands. Neither `--help` nor documentation lists a command before the release that ships it.
+- **FR98**: A release must not advertise in `--help` or documentation any command, option, or field from this spec that it doesn't implement. PRD §7's sequencing applies. The first release ships `list`, `describe`, `diff`, `create`, and `revise` (§3.2–§3.6), with §3.13–§3.16 for those commands. The second ships `edit`, `set-status`, `reviewers list`, `reviewers update`, and `review` (§3.8–§3.12). `pull` (§3.7) ships when FR100's dependency lands. Neither `--help` nor documentation lists a command before the release that ships it.
 - **FR99**: FR18 depends on the public Platform API reporting a proposal's requested reviewers (§7). Until it does, `describe`'s output has no `requested_reviewers` field and no requested-reviewers section in text output. The field is left out, not set to `null`, and Rover doesn't advertise it. This doesn't hold back any other part of `describe`.
-- **FR100**: §3.7 depends on the public Platform API exposing GraphOS's proposal merge (§7). Until it does, Rover doesn't ship `sync`, FR16 keeps the Studio wording, and FR23 drops its last sentence. `sync` ships on its own once the dependency lands, per PRD §7.
+- **FR100**: §3.7 depends on the public Platform API exposing GraphOS's proposal merge (§7). Until it does, Rover doesn't ship `pull`, FR16 keeps the Studio wording, and FR23 drops its last sentence. `pull` ships on its own once the dependency lands, per PRD §7.
 - **FR101**: `--key` (FR32–FR34) depends on the public Platform API storing a creation key on a proposal and filtering proposals by it (§7). Until it does, `create` has no `--key` option, its JSON payload has no `key` field (left out, not `null`), and its help text says that a retried `create` can create a duplicate proposal, so a caller should keep the proposal ID from the first run. FR36's message drops its hint to re-run with `--key`. The `ambiguous_key` reason ships with `--key`.
 - **FR102**: FR62's named variant and `describe`'s `implementation_variant` depend on the public Platform API exposing the graph's implementation variant (§7). Until it does, FR62's `implemented` message makes no request and uses this generic form, and `describe` leaves `implementation_variant` out rather than setting it to `null`:
 
@@ -714,11 +715,11 @@ Given a proposal opened with `set-status ... open`, when the last required revie
 **Approved and implemented can't be set directly**
 When `set-status inventory@p-101 approved` runs, then it exits 1 with the status error, no request is made, and nothing changes.
 
-**Syncing brings upstream changes in**
-Given `inventory@current` added `Review.rating` after `p-101` branched, and `p-101` doesn't touch `reviews`, when `rover proposal sync inventory@p-101 --base-revision rev-9f… --format json` runs, then `data.synced` and `data.is_merge` are `true`. `describe` then reports `source_variant_changed: false`, and `diff` shows only `Product.weight`, with no warning.
+**Pulling brings upstream changes in**
+Given `inventory@current` added `Review.rating` after `p-101` branched, and `p-101` doesn't touch `reviews`, when `rover proposal pull inventory@p-101 --base-revision rev-9f… --format json` runs, then `data.pulled` and `data.is_merge` are `true`. `describe` then reports `source_variant_changed: false`, and `diff` shows only `Product.weight`, with no warning.
 
-**A sync conflict needs a resolution**
-Given both `p-101` and `inventory@current` changed `products` in ways GraphOS can't merge, when `sync` runs with no schemas, then it exits 1 with the sync-conflict code, `data.conflicts` names `products`, and nothing is saved. When it runs again with `--name products --schema ./products.resolved.graphql`, then the merge revision is saved. When it runs with `--name reviews --schema ./reviews.graphql` instead, then it exits 1 with the subgraph-input-doesn't-apply code and `details.reason` `not_in_conflict` and nothing is saved. When it runs with `--write-merged ./merge`, then `./merge/products.graphql` holds GraphOS's partial merge, `data.written_files` names it, nothing is saved, and the exit code is 1.
+**A pull conflict needs a resolution**
+Given both `p-101` and `inventory@current` changed `products` in ways GraphOS can't merge, when `pull` runs with no schemas, then it exits 1 with the pull-conflict code, `data.conflicts` names `products`, and nothing is saved. When it runs again with `--name products --schema ./products.resolved.graphql`, then the merge revision is saved. When it runs with `--name reviews --schema ./reviews.graphql` instead, then it exits 1 with the subgraph-input-doesn't-apply code and `details.reason` `not_in_conflict` and nothing is saved. When it runs with `--write-merged ./merge`, then `./merge/products.graphql` holds GraphOS's partial merge, `data.written_files` names it, nothing is saved, and the exit code is 1.
 
 **Finding a reviewer's ID**
 When `rover proposal reviewers list inventory --search ada --format json` runs with a user credential, then `data.members` contains Ada's `user_id`, and `rover proposal reviewers update inventory@p-101 --add <that id>` requests her review. When the same `reviewers list` runs with a graph API key, then it exits 1 with the permission code, `details.reason` `permission_denied`, and the guidance to use a personal credential or Studio, and nothing changes.
@@ -751,7 +752,8 @@ Decisions taken while drafting, resolving the PRD's "resolve in the spec" questi
 - **Composition side effects are stated on every save** (FR50). Whether teams run routers against proposal variants is unknown; stating it costs one clause and is never wrong, while omitting it surprises exactly the teams it matters to.
 - **`revise` takes one subgraph the way `subgraph publish` does, and several through the supergraph config** (FR39, FR40). Splitting a name/path pair into repeatable options would mean pairing them by order, which an optional routing URL breaks. The editing workflow already composes locally with a supergraph config, so saving from the same file avoids a second way of listing subgraphs. Only local sources are saved. A graph-ref entry is usually the source variant or the proposal itself, and saving an introspected schema would make the revision depend on whatever happened to be running. Both are skipped visibly rather than silently.
 - **A proposal is created with its first revision** (FR29, FR31). An empty proposal confuses reviewers, and GraphOS's proposals check has nothing to match against it. Taking schemas at creation also makes one command enough for CI and agents. The cost is two changes in GraphOS from one command; FR36 reports a partial failure explicitly, and `--key` makes a retry finish the job. With the schema as `create`'s input, the description is plain text given by option, so stdin is only ever a schema or config.
-- **`sync` asks GraphOS to merge; Rover doesn't merge** (FR52, FR55). GraphOS's merge result gives Rover the three-way merge without needing each subgraph's schema at the merge base, which the API doesn't return, and saving with GraphOS's merge marker makes the revision count as a merge, so GraphOS compares against the new base. The caller resolves conflicts, as in Studio's merge editor, starting from GraphOS's partial merge if they like (`--write-merged`). The verb is `sync` rather than `pull`, which suggests fetching to local disk.
+- **`pull` and `edit` are their own verbs, not options on `revise`** (FR1, FR3). The three commands differ in input, outcome, and risk. `revise` takes schemas and a base revision, and produces a revision with check results and exit codes 3 to 5. `edit` takes prose and produces none of that. `pull` takes no schemas except to resolve conflicts, and its merge comes from GraphOS, not from the caller's files. As options on one command, most options would be forbidden with most modes, so `--help` would list flags that don't apply together and a bad combination would be a runtime usage error instead of something the command line can't express. The split also suits agents and harnesses. An agent picks a verb by its name and description, and each verb here has a small set of options that are always meaningful, so a call is either well-formed or rejected before any request. A harness can also grant by verb: allow `edit` and `diff` freely, and ask a person before `revise`, `pull`, or `set-status`, which isn't possible if schema changes and prose changes share one command. Single-purpose verbs also keep each command's JSON output stable, with `saved` and `check_state` only where a revision is saved.
+- **`pull` asks GraphOS to merge; Rover doesn't merge** (FR52, FR55). GraphOS's merge result gives Rover the three-way merge without needing each subgraph's schema at the merge base, which the API doesn't return, and saving with GraphOS's merge marker makes the revision count as a merge, so GraphOS compares against the new base. The caller resolves conflicts, as in Studio's merge editor, starting from GraphOS's partial merge if they like (`--write-merged`). The verb is `pull` because it matches Studio's Pull changes and the flow only goes one way, from the source variant into the proposal. It changes nothing on the caller's disk except with `--write-merged`, and the help text and the command table say so. `sync` was rejected because it reads as two-way.
 - **Rover applies GraphOS's permissions as they are** (FR89), resolving the PRD's credential-types question. GraphOS decides by the caller's role on the graph, whether it authored the proposal, and whether it's a requested reviewer, not by credential type, so Rover checks none of these. Every credential Rover supports works the same way, including `rover auth login` grants, device-code grants, and client-credential pairs. A graph API key can create proposals and revise the ones it created; only requested reviewers, who are always users, can review.
 - **Publishing doesn't report implemented proposals** (FR85), resolving the PRD's question on timing. GraphOS matches a publish to proposals asynchronously, after the launch, with no signal that matching has finished, so Rover could never tell "no proposal was implemented" from "not matched yet". It also can't read which variant implements a graph's proposals. `describe` reports what GraphOS has matched, which is always correct. Publish-time reporting can follow if the Platform API reports a launch's implemented proposals and when matching is done.
 - **Plan and graph-type refusals are GraphOS's message, not a Rover code** (FR90). GraphOS signals a missing plan as an ordinary permission error and doesn't expose the plan, so Rover can't tell it from a role refusal without parsing message text. GraphOS's message already says what's wrong.
@@ -763,7 +765,7 @@ Decisions taken while drafting, resolving the PRD's "resolve in the spec" questi
 - **The stale-revision check is Rover's and is best-effort** (FR76). GraphOS accepts a review of an older revision. Rover narrows the window to the time between its read and its write, and the help text says so rather than promising more.
 - **`--ignore-pending-checks` doesn't imply `--confirm-failed-checks`** (FR79). They acknowledge different risks, and a caller who overrode "not finished yet" hasn't seen which checks failed.
 - **Requested reviewers are reported once the Platform API exposes them** (FR18, FR99). The public proposal type can update requested reviewers but doesn't report them. GraphOS already tracks them and Studio shows them, so exposing them is the kind of small addition PRD §6 allows, and it's tracked as a dependency rather than deferring that part of goal 1. Until it lands, `describe` ships without the field instead of waiting for it.
-- **`diff` diffs against the source variant now, and says so** (FR21–FR23). The public Platform API returns a subgraph's schema only for a variant's current state. Launches record each subgraph's hash, not its schema. A revision does record its merge base, but only as a whole supergraph, so subgraph schemas at the branch point or at an earlier revision still can't be recovered. A diff against the current source variant is exact for proposals with no upstream changes, including any just brought up to date with `sync`, and is clearly flagged otherwise. The output carries only the patch so it can go straight into standard patch tooling.
+- **`diff` diffs against the source variant now, and says so** (FR21–FR23). The public Platform API returns a subgraph's schema only for a variant's current state. Launches record each subgraph's hash, not its schema. A revision does record its merge base, but only as a whole supergraph, so subgraph schemas at the branch point or at an earlier revision still can't be recovered. A diff against the current source variant is exact for proposals with no upstream changes, including any just brought up to date with `pull`, and is clearly flagged otherwise. The output carries only the patch so it can go straight into standard patch tooling.
 
 ## 7. Dependencies and open questions
 
@@ -771,7 +773,7 @@ Decisions taken while drafting, resolving the PRD's "resolve in the spec" questi
 - **Dependency: exposing `Graph.proposalsImplementationVariant` in the public Platform API.** GraphOS already has the field; it needs tagging for the public API. Needed for FR62's named variant and `describe`'s `implementation_variant` (FR102). Raise it with the team that owns the API alongside the other dependencies.
 - **Dependency: exposing requested reviewers in the public Platform API.** `Proposal.requestedReviewers` exists and is tagged internal-only; it needs tagging for the public API. Needed for FR18, so an agent can see who still needs to review. To be agreed with the team that owns the API and tracked as a dependency (PRD §6).
 - **Dependency: exposing `Proposal.mergedSdlWithConflicts` and `PublishProposalSubgraphsInput.mergeUpdateCompositionId` in the public Platform API.** Both exist and back Studio's Pull changes and Save merge; they need tagging for the public API. Needed for §3.7 (FR100). Raise them with the team that owns the API alongside the other dependencies.
-- **Whether the API can return each subgraph's schema at the merge base, or as of any revision,** so `diff` could diff against the branch point or between two revisions. `sync` doesn't need it.
+- **Whether the API can return each subgraph's schema at the merge base, or as of any revision,** so `diff` could diff against the branch point or between two revisions. `pull` doesn't need it.
 
 ## 8. Test obligations
 
@@ -779,7 +781,7 @@ Decisions taken while drafting, resolving the PRD's "resolve in the spec" questi
 - Cover FR42's no-op against a base revision that is and isn't the latest, and FR43's conflict, with the Platform API stubbed.
 - Cover FR76–FR79 for every combination of check state and override option, in and out of a terminal, and assert no write is attempted when Rover refuses.
 - Cover FR32's three outcomes (none, one, more than one matching key), with and without changes to save on the existing proposal, FR31's nothing-to-propose refusal, and FR36's partial failure and its retry with `--key`, against a stubbed Platform API.
-- Cover `sync` already up to date, merging cleanly, conflicting, `--write-merged` (with and without existing files and `--force`), resolving, a resolution for a subgraph not in conflict, and a concurrent revision, with the Platform API stubbed.
+- Cover `pull` already up to date, merging cleanly, conflicting, `--write-merged` (with and without existing files and `--force`), resolving, a resolution for a subgraph not in conflict, and a concurrent revision, with the Platform API stubbed.
 - Assert `list`, `describe`, `diff`, and `reviewers list` issue no mutating request.
 - Apply `diff`'s output with standard patch tooling against fetched base files for a modified, an added, and a removed subgraph, and cover FR24's single re-read.
 - Cover each inference in FR91, including a GraphOS refusal that matches none of them and is reported unclassified with GraphOS's message.
