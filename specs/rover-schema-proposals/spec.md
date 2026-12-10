@@ -342,7 +342,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
   The JSON error carries `base_revision_id`, `latest_revision_id`, and the newer revision's author as fields.
 - **FR44**: A save whose base revision GraphOS doesn't yet report as usable, as can happen just after a proposal is created, fails without saving, as an unclassified error whose message says to retry shortly; Rover first reads the revision once more. A save whose base revision is no longer the latest fails as FR43 describes.
 - **FR45**: A proposal in `closed` or `implemented` can't take a revision. Rover reports GraphOS's refusal with the status error of §3.15.
-- **FR46**: **Precedence.** `revise` checks in this order, and the first that applies decides the outcome: usage errors (FR41); the no-op (FR42); the concurrent revision (FR43); then GraphOS's refusals, including a base revision not yet usable (FR44) and a status that can't take a revision (FR45). A save whose subgraphs already match therefore reports `saved: false` and exits as FR49 describes for a no-op, even on a `closed` proposal, and `data.status` shows `closed`. `create` and `update` follow the same order for their saves.
+- **FR46**: **Precedence.** `revise` checks in this order, and the first that applies decides the outcome: usage errors (FR41); the no-op (FR42); the concurrent revision (FR43); then GraphOS's refusals, including a base revision not yet usable (FR44) and a status that can't take a revision (FR45). A save whose subgraphs already match therefore reports `saved: false` and exits as FR49 describes for a no-op, even on a `closed` proposal. `create` and `update` follow the same order for their saves.
 - **FR47**: Rover must attach the same git context to the revision that `rover subgraph publish` attaches to a publish, detected the same way, so a reviewer can trace a revision to its commit.
 - **FR48**: **Waiting.** By default, after saving, Rover waits for the revision's composition and checks to finish, up to the checks timeout Rover already applies to `rover subgraph check`, and reports the final result. `--wait-timeout-seconds <N>` overrides the limit for this call, and `--no-wait` returns as soon as the revision is saved. Rover never waits for a review.
 - **FR49**: **Exit codes.**
@@ -635,7 +635,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
   | Composition failed | existing E027 | none. A revision saved but didn't compose: FR49's exit 5, with `data.saved: true` |
   | Proposal lookup | new | `not_found`; `ambiguous_key` (FR32) |
   | Revision out of date | new | `concurrent_revision` † (FR43); `existing_proposal` (FR32); `stale_review` (FR76) |
-  | Status can't take this action | new | none † (FR45, FR63); also FR62's refusals of `approved` and `implemented` |
+  | Status can't take this action | new | none † (FR45, FR54, FR63); also FR62's refusals of `approved` and `implemented` |
   | Update conflict | new | none (FR55) |
   | Output exists | new | none (FR56) |
   | Subgraph input doesn't apply | new | `no_changes` (FR31); `not_in_conflict` (FR57) |
@@ -643,7 +643,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
   A plan that doesn't include proposals is refused by GraphOS as an ordinary permission error and is reported as E033 `permission_denied` with GraphOS's message. A refusal to create a proposal from a monograph or contract variant is reported unclassified. A GraphOS refusal Rover can't classify is reported as Rover reports any other GraphOS error, with GraphOS's message unchanged and no proposal-specific code. E062's documentation is generalized to cover any action that needs an explicit confirmation, not only `auth grants revoke`.
 - **FR91**: Rover infers anything marked † only from state it has read, never from GraphOS's message text:
   - **Concurrent revision**: the latest revision Rover read just before saving isn't the base revision, or GraphOS refused the save and the latest revision Rover reads after the refusal isn't the base revision.
-  - **Status can't take the action**: GraphOS refused, and the status Rover read before the write is `closed` or `implemented` for `revise`, or the requested transition for `set-status`.
+  - **Status can't take the action**: GraphOS refused, and the status Rover read before the write is `closed` or `implemented` for `revise` or `update`, or the requested transition for `set-status`.
   - **Reviewer rules**: GraphOS refused a review and the caller is the proposal's author. "Not a requested reviewer" is inferred only once requested reviewers can be read (FR18); until then that refusal is E033 with `permission_denied`, or unclassified, with GraphOS's message.
 - **FR92**: A permission refusal must name the action and the graph, and carry GraphOS's message unchanged:
 
