@@ -1,4 +1,7 @@
-use super::{runner::subgraph_publish_mutation, subgraph_publish_launch_status_query};
+use super::{
+    runner::subgraph_publish_mutation, subgraph_publish_async_mutation,
+    subgraph_publish_launch_result_query, subgraph_publish_launch_status_query,
+};
 use crate::shared::{DownstreamLaunch, GitContext, LaunchStatus};
 
 pub(crate) type ResponseData = subgraph_publish_mutation::ResponseData;
@@ -10,6 +13,19 @@ use apollo_federation_types::rover::BuildErrors;
 
 type SchemaInput = subgraph_publish_mutation::PartialSchemaInput;
 type GitContextInput = subgraph_publish_mutation::GitContextInput;
+
+pub(crate) type AsyncMutationVariables = subgraph_publish_async_mutation::Variables;
+type AsyncSubgraphInput = subgraph_publish_async_mutation::PublishSubgraphsSubgraphInput;
+type AsyncSchemaInput = subgraph_publish_async_mutation::PartialSchemaInput;
+type AsyncGitContextInput = subgraph_publish_async_mutation::GitContextInput;
+pub(crate) type AsyncPublishResult =
+    subgraph_publish_async_mutation::SubgraphPublishAsyncMutationGraphPublishSubgraphsAsyncBuild;
+
+pub(crate) type LaunchResult =
+    subgraph_publish_launch_result_query::SubgraphPublishLaunchResultQueryGraphVariantLaunch;
+pub(crate) type LaunchBuildResult =
+    subgraph_publish_launch_result_query::SubgraphPublishLaunchResultQueryGraphVariantLaunchBuildResult;
+pub(crate) type SubgraphChangeType = subgraph_publish_launch_result_query::SubgraphChangeType;
 
 use rover_studio::types::GraphRef;
 use rover_tower::poll_retry::{PollOutcome, SimplePollOutcome};
@@ -216,6 +232,43 @@ impl From<SubgraphPublishInput> for MutationVariables {
             // whether launch polling was requested -- see its comment for
             // why this can't just be left `None`.
             downstream_launch_initiation: None,
+        }
+    }
+}
+
+impl From<LaunchStatusInput> for subgraph_publish_launch_result_query::Variables {
+    fn from(input: LaunchStatusInput) -> Self {
+        let (graph_id, variant) = input.graph_ref.into_parts();
+        Self {
+            graph_id,
+            variant,
+            launch_id: input.launch_id,
+        }
+    }
+}
+
+impl From<SubgraphPublishInput> for AsyncMutationVariables {
+    fn from(publish_input: SubgraphPublishInput) -> Self {
+        let (graph_id, variant) = publish_input.graph_ref.into_parts();
+        Self {
+            graph_id,
+            variant,
+            revision: "".to_string(),
+            subgraph_inputs: vec![AsyncSubgraphInput {
+                name: publish_input.subgraph,
+                url: publish_input.url,
+                active_partial_schema: AsyncSchemaInput {
+                    sdl: Some(publish_input.schema),
+                    hash: None,
+                },
+            }],
+            git_context: AsyncGitContextInput {
+                branch: publish_input.git_context.branch,
+                commit: publish_input.git_context.commit,
+                committer: publish_input.git_context.author,
+                remote_url: publish_input.git_context.remote_url,
+                message: publish_input.changelog_message,
+            },
         }
     }
 }

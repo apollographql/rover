@@ -6,7 +6,10 @@ use rover_studio::types::GraphRef;
 use rover_tower::poll_retry::poll_until_complete;
 use tower::{Service, ServiceExt};
 
-use super::{service::SubgraphPublishLaunchStatus, types::*};
+use super::{
+    service::{SubgraphPublishAsync, SubgraphPublishLaunchResult, SubgraphPublishLaunchStatus},
+    types::*,
+};
 use crate::{
     blocking::StudioClient,
     operations::{
@@ -41,10 +44,7 @@ pub(crate) struct SubgraphPublishMutation;
 ///
 /// `launch_poll_timeout_seconds: None` skips polling entirely, and requests
 /// `ASYNC` downstream-launch initiation instead of `SYNC` -- avoiding the
-/// server-side wait too, not just the client-side one. Used by `rover init`,
-/// which publishes several subgraphs to the same variant in a row and
-/// doesn't need to wait on -- or even look at -- any of their launches, only
-/// the last of which wouldn't even be superseded.
+/// server-side wait too, not just the client-side one.
 pub async fn run(
     input: SubgraphPublishInput,
     client: &StudioClient,
@@ -53,7 +53,7 @@ pub async fn run(
     let graph_ref = input.graph_ref.clone();
     let mut variables: MutationVariables = input.clone().into();
     // `SYNC` only when we're actually going to poll the result -- otherwise
-    // this publish (e.g. from `rover init`) would still pay for synchronous
+    // this publish would still pay for synchronous
     // downstream-launch initiation server-side even though nothing reads the
     // result. Explicitly `Some(ASYNC)` rather than `None`: `graphql_client`
     // serializes a `None` variable as JSON `null` (this operation doesn't opt
@@ -65,46 +65,7 @@ pub async fn run(
         Some(_) => subgraph_publish_mutation::DownstreamLaunchInitiation::SYNC,
         None => subgraph_publish_mutation::DownstreamLaunchInitiation::ASYNC,
     });
-    // We don't want to implicitly convert non-federated graph to supergraphs.
-    // Error here if no --convert flag is passed _and_ the current context
-    // is non-federated. Add a suggestion to require a --convert flag.
-    if !input.convert_to_federated_graph {
-        // first, check if the variant exists _at all_
-        // if it doesn't exist, there is no graph schema to "convert"
-        // so don't require --convert in this case, just publish the subgraph
-        let variant_exists = variant::run(
-            VariantListInput {
-                graph_ref: graph_ref.clone(),
-            },
-            client,
-        )
-        .await
-        .is_ok();
-
-        if variant_exists {
-            // check if subgraphs have ever been published to this graph ref
-            let is_federated = is_federated::run(
-                IsFederatedInput {
-                    graph_ref: graph_ref.clone(),
-                },
-                client,
-            )
-            .await?;
-
-            if !is_federated {
-                return Err(RoverClientError::ExpectedFederatedGraph {
-                    graph_ref,
-                    can_operation_convert: true,
-                });
-            }
-        } else {
-            tracing::debug!(
-                "Publishing new subgraph {} to {}",
-                &input.subgraph,
-                &input.graph_ref
-            );
-        }
-    }
+    ensure_federated_or_converting(&input, client).await?;
     let data = client.post::<SubgraphPublishMutation>(variables).await?;
     let publish_response = get_publish_response_from_data(data, graph_ref.clone())?;
 
@@ -154,6 +115,222 @@ pub async fn run(
         launch_superseded,
         downstream_launches,
     ))
+}
+
+/// Publishes a subgraph schema with `publishSubgraphsAsyncBuild`, which
+/// returns as soon as the launch is created instead of holding the request
+/// open while the supergraph builds. Polls the launch the same way `run`
+/// does, then reads composition errors, subgraph changes and the API schema
+/// hash from the finished launch, so the response matches `run`'s.
+///
+/// Composition errors are reported in `build_errors` with no
+/// `launch_status`, as `run` reports them, rather than as a failed launch.
+pub async fn run_async(
+    input: SubgraphPublishInput,
+    client: &StudioClient,
+    launch_poll_timeout_seconds: u64,
+) -> Result<SubgraphPublishResponse, RoverClientError> {
+    let graph_ref = input.graph_ref.clone();
+    let subgraph = input.subgraph.clone();
+    ensure_federated_or_converting(&input, client).await?;
+    let mut publish_service = SubgraphPublishAsync::new(
+        client
+            .studio_graphql_service()
+            .map_err(|err| RoverClientError::ServiceReady(Box::new(err)))?,
+    );
+    let publish_response = publish_service.ready().await?.call(input).await?;
+    let is_new_launch = publish_response.is_new_launch;
+    let launch_url = publish_response.launch_url;
+    let launch_cli_copy = publish_response.launch_cli_copy;
+
+    let Some(launch) = publish_response.launch else {
+        return Ok(build_async_response(
+            &subgraph,
+            is_new_launch,
+            launch_url,
+            launch_cli_copy,
+            None,
+            None,
+        ));
+    };
+
+    let snapshot =
+        match poll_launch(&graph_ref, &launch.id, client, launch_poll_timeout_seconds).await {
+            Ok(snapshot) => snapshot,
+            Err(RoverClientError::LaunchTimeoutError { url }) => {
+                let response = build_async_response(
+                    &subgraph,
+                    is_new_launch,
+                    launch_url,
+                    launch_cli_copy,
+                    None,
+                    None,
+                );
+                return Err(RoverClientError::PublishLaunchTimeout {
+                    url,
+                    publish_response: serde_json::json!(response),
+                });
+            }
+            Err(err) => return Err(err),
+        };
+
+    let mut result_service = SubgraphPublishLaunchResult::new(
+        client
+            .studio_graphql_service()
+            .map_err(|err| RoverClientError::ServiceReady(Box::new(err)))?,
+    );
+    let launch_result = result_service
+        .ready()
+        .await?
+        .call(LaunchStatusInput {
+            graph_ref,
+            launch_id: launch.id,
+        })
+        .await?;
+
+    Ok(build_async_response(
+        &subgraph,
+        is_new_launch,
+        launch_url,
+        launch_cli_copy,
+        Some(LaunchesReport::new(snapshot)),
+        launch_result,
+    ))
+}
+
+/// Builds `run_async`'s response from the finished launch. `launches` and
+/// `launch_result` are `None` when there was no launch to poll.
+///
+/// When `is_new_launch` is false, the orchestrator skipped the publish because
+/// the variant's build input already matched its latest launch, and the launch
+/// is that earlier one. Its build result still applies, but its subgraph
+/// changes and publish came from an earlier publish, so nothing is reported
+/// as updated, matching `run` for an unchanged subgraph.
+fn build_async_response(
+    subgraph: &str,
+    is_new_launch: bool,
+    launch_url: Option<String>,
+    launch_cli_copy: Option<String>,
+    launches: Option<LaunchesReport>,
+    launch_result: Option<LaunchResult>,
+) -> SubgraphPublishResponse {
+    let (is_published, subgraph_changes, build_result) = match launch_result {
+        Some(result) => (
+            result.is_published.unwrap_or(false),
+            result.subgraph_changes,
+            result.build.and_then(|build| build.result),
+        ),
+        None => (false, Some(Vec::new()), None),
+    };
+
+    let (api_schema_hash, build_errors): (Option<String>, BuildErrors) = match build_result {
+        Some(LaunchBuildResult::BuildSuccess(success)) => {
+            (Some(success.core_schema.api_hash), BuildErrors::new())
+        }
+        Some(LaunchBuildResult::BuildFailure(failure)) => (
+            None,
+            failure
+                .error_messages
+                .into_iter()
+                .map(|error| {
+                    BuildError::composition_error(error.code, Some(error.message), None, None)
+                })
+                .collect(),
+        ),
+        None => (None, BuildErrors::new()),
+    };
+
+    // GraphOS computes a launch's subgraph changes against the previous
+    // launch, so a variant's first launch has none to compare with and returns
+    // `null`. Every subgraph in that launch is new.
+    let change_type = match subgraph_changes {
+        _ if !is_new_launch => None,
+        None => Some(SubgraphChangeType::ADDITION),
+        Some(changes) => changes
+            .into_iter()
+            .find(|change| change.name == subgraph)
+            .map(|change| change.type_),
+    };
+    let subgraph_was_created = matches!(change_type, Some(SubgraphChangeType::ADDITION));
+    let subgraph_was_updated =
+        subgraph_was_created || matches!(change_type, Some(SubgraphChangeType::MODIFICATION));
+
+    let LaunchesReport {
+        launch_status,
+        launch_superseded,
+        downstream_launches,
+    } = match launches {
+        // Like `run`, composition errors are reported as build errors, not as
+        // a failed launch.
+        Some(report) if build_errors.is_empty() => report,
+        _ => LaunchesReport {
+            launch_status: None,
+            launch_superseded: false,
+            downstream_launches: Vec::new(),
+        },
+    };
+
+    SubgraphPublishResponse {
+        api_schema_hash,
+        supergraph_was_updated: is_new_launch && is_published,
+        subgraph_was_created,
+        subgraph_was_updated,
+        build_errors,
+        launch_url,
+        launch_cli_copy,
+        launch_status,
+        launch_superseded,
+        downstream_launches,
+    }
+}
+
+/// We don't want to implicitly convert non-federated graph to supergraphs.
+/// Error here if no --convert flag is passed _and_ the current context
+/// is non-federated. Add a suggestion to require a --convert flag.
+async fn ensure_federated_or_converting(
+    input: &SubgraphPublishInput,
+    client: &StudioClient,
+) -> Result<(), RoverClientError> {
+    if input.convert_to_federated_graph {
+        return Ok(());
+    }
+    let graph_ref = input.graph_ref.clone();
+    // first, check if the variant exists _at all_
+    // if it doesn't exist, there is no graph schema to "convert"
+    // so don't require --convert in this case, just publish the subgraph
+    let variant_exists = variant::run(
+        VariantListInput {
+            graph_ref: graph_ref.clone(),
+        },
+        client,
+    )
+    .await
+    .is_ok();
+
+    if variant_exists {
+        // check if subgraphs have ever been published to this graph ref
+        let is_federated = is_federated::run(
+            IsFederatedInput {
+                graph_ref: graph_ref.clone(),
+            },
+            client,
+        )
+        .await?;
+
+        if !is_federated {
+            return Err(RoverClientError::ExpectedFederatedGraph {
+                graph_ref,
+                can_operation_convert: true,
+            });
+        }
+    } else {
+        tracing::debug!(
+            "Publishing new subgraph {} to {}",
+            &input.subgraph,
+            &input.graph_ref
+        );
+    }
+    Ok(())
 }
 
 /// Hand-builds a Studio launch URL for a downstream contract-variant launch.
@@ -568,7 +745,8 @@ mod tests {
                     "serviceWasUpdated": true,
                     "launch": null,
                     "launchUrl": null,
-                    "launchCliCopy": null
+                    "launchCliCopy": null,
+                    "isNewLaunch": true
                 } } }
             }));
         });
@@ -620,8 +798,7 @@ mod tests {
     }
 
     /// `None` skips polling entirely regardless of whether the mutation
-    /// triggered a launch -- used by `rover init`, which doesn't need launch
-    /// data and shouldn't block on it. No `SubgraphPublishLaunchStatusQuery`
+    /// triggered a launch. No `SubgraphPublishLaunchStatusQuery`
     /// mock is registered, so a regression that polls anyway would fail this
     /// test via an unmatched request; the mutation mock additionally asserts
     /// `ASYNC` was requested, so a regression that kept sending `SYNC`
@@ -786,5 +963,233 @@ mod tests {
 
         assert_that!(response.launch_status).is_equal_to(Some(LaunchStatus::INITIATED));
         assert_that!(response.launch_superseded).is_true();
+    }
+
+    fn launch_result(json: serde_json::Value) -> LaunchResult {
+        serde_json::from_value(json).unwrap()
+    }
+
+    fn completed_launches() -> LaunchesReport {
+        LaunchesReport {
+            launch_status: Some(LaunchStatus::COMPLETED),
+            launch_superseded: false,
+            downstream_launches: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn build_async_response_reports_a_created_subgraph() {
+        let result = launch_result(json!({
+            "isPublished": true,
+            "subgraphChanges": [{ "name": "subgraph", "type": "ADDITION" }],
+            "build": { "result": {
+                "__typename": "BuildSuccess",
+                "coreSchema": { "apiHash": "5gf564" }
+            } }
+        }));
+
+        let response = build_async_response(
+            "subgraph",
+            true,
+            None,
+            None,
+            Some(completed_launches()),
+            Some(result),
+        );
+
+        assert_that!(response.api_schema_hash).is_equal_to(Some("5gf564".to_string()));
+        assert_that!(response.supergraph_was_updated).is_true();
+        assert_that!(response.subgraph_was_created).is_true();
+        assert_that!(response.subgraph_was_updated).is_true();
+        assert_that!(response.build_errors.is_empty()).is_true();
+        assert_that!(response.launch_status).is_equal_to(Some(LaunchStatus::COMPLETED));
+    }
+
+    /// A variant's first launch has no previous launch to diff against, so
+    /// GraphOS returns `null` subgraph changes.
+    #[test]
+    fn build_async_response_reports_a_subgraph_in_a_variants_first_launch_as_created() {
+        let result = launch_result(json!({
+            "isPublished": true,
+            "subgraphChanges": null,
+            "build": { "result": {
+                "__typename": "BuildSuccess",
+                "coreSchema": { "apiHash": "5gf564" }
+            } }
+        }));
+
+        let response = build_async_response(
+            "subgraph",
+            true,
+            None,
+            None,
+            Some(completed_launches()),
+            Some(result),
+        );
+
+        assert_that!(response.subgraph_was_created).is_true();
+        assert_that!(response.subgraph_was_updated).is_true();
+        assert_that!(response.supergraph_was_updated).is_true();
+    }
+
+    #[test]
+    fn build_async_response_ignores_changes_to_other_subgraphs() {
+        let result = launch_result(json!({
+            "isPublished": false,
+            "subgraphChanges": [{ "name": "other", "type": "MODIFICATION" }],
+            "build": null
+        }));
+
+        let response = build_async_response(
+            "subgraph",
+            true,
+            None,
+            None,
+            Some(completed_launches()),
+            Some(result),
+        );
+
+        assert_that!(response.subgraph_was_created).is_false();
+        assert_that!(response.subgraph_was_updated).is_false();
+        assert_that!(response.supergraph_was_updated).is_false();
+    }
+
+    /// A reused launch belongs to an earlier publish, so its subgraph changes
+    /// and publish aren't reported as this publish's, but its build result is.
+    #[test]
+    fn build_async_response_reports_a_reused_launch_as_not_updated() {
+        let result = launch_result(json!({
+            "isPublished": true,
+            "subgraphChanges": [{ "name": "subgraph", "type": "MODIFICATION" }],
+            "build": { "result": {
+                "__typename": "BuildSuccess",
+                "coreSchema": { "apiHash": "5gf564" }
+            } }
+        }));
+
+        let response = build_async_response(
+            "subgraph",
+            false,
+            None,
+            None,
+            Some(completed_launches()),
+            Some(result),
+        );
+
+        assert_that!(response.subgraph_was_created).is_false();
+        assert_that!(response.subgraph_was_updated).is_false();
+        assert_that!(response.supergraph_was_updated).is_false();
+        assert_that!(response.api_schema_hash).is_equal_to(Some("5gf564".to_string()));
+        assert_that!(response.launch_status).is_equal_to(Some(LaunchStatus::COMPLETED));
+    }
+
+    /// Composition errors come back as build errors with no launch status,
+    /// the way `run` reports them, so the CLI prints them the same way.
+    #[test]
+    fn build_async_response_reports_composition_errors_as_build_errors() {
+        let result = launch_result(json!({
+            "isPublished": false,
+            "subgraphChanges": [{ "name": "subgraph", "type": "MODIFICATION" }],
+            "build": { "result": {
+                "__typename": "BuildFailure",
+                "errorMessages": [
+                    { "code": "ERROR", "message": "[Products] Product -> another one" }
+                ]
+            } }
+        }));
+        let failed_launch = LaunchesReport {
+            launch_status: Some(LaunchStatus::FAILED),
+            launch_superseded: false,
+            downstream_launches: Vec::new(),
+        };
+
+        let response = build_async_response(
+            "subgraph",
+            true,
+            None,
+            None,
+            Some(failed_launch),
+            Some(result),
+        );
+
+        assert_that!(response.build_errors).is_equal_to(BuildErrors::from(vec![
+            BuildError::composition_error(
+                Some("ERROR".to_string()),
+                Some("[Products] Product -> another one".to_string()),
+                None,
+                None,
+            ),
+        ]));
+        assert_that!(response.api_schema_hash).is_none();
+        assert_that!(response.subgraph_was_updated).is_true();
+        assert_that!(response.launch_status).is_none();
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn run_async_polls_the_launch_and_reads_its_result(test_input: SubgraphPublishInput) {
+        use httpmock::prelude::*;
+
+        let server = MockServer::start_async().await;
+        server.mock(|when, then| {
+            when.method(POST)
+                .body_includes("SubgraphPublishAsyncMutation")
+                .body_includes(r#""name":"subgraph""#);
+            then.status(200).json_body(json!({
+                "data": { "graph": { "publishSubgraphsAsyncBuild": {
+                    "launch": { "id": "launch-1" },
+                    "launchUrl": "https://studio.apollographql.com/graph/mygraph/launches/launch-1",
+                    "launchCliCopy": null,
+                    "isNewLaunch": true
+                } } }
+            }));
+        });
+        server.mock(|when, then| {
+            when.method(POST)
+                .body_includes("SubgraphPublishLaunchStatusQuery");
+            then.status(200).json_body(json!({
+                "data": { "graph": { "variant": { "launch": {
+                    "id": "launch-1",
+                    "graphId": "mygraph",
+                    "graphVariant": "current",
+                    "status": "LAUNCH_COMPLETED",
+                    "supersededAt": null,
+                    "downstreamLaunches": []
+                } } } }
+            }));
+        });
+        server.mock(|when, then| {
+            when.method(POST)
+                .body_includes("SubgraphPublishLaunchResultQuery");
+            then.status(200).json_body(json!({
+                "data": { "graph": { "variant": { "launch": {
+                    "isPublished": true,
+                    "subgraphChanges": [{ "name": "subgraph", "type": "MODIFICATION" }],
+                    "build": { "result": {
+                        "__typename": "BuildSuccess",
+                        "coreSchema": { "apiHash": "5gf564" }
+                    } }
+                } } } }
+            }));
+        });
+
+        let response = run_async(test_input, &test_client(&server.url("/")), 30)
+            .await
+            .unwrap();
+
+        assert_that!(response).is_equal_to(SubgraphPublishResponse {
+            api_schema_hash: Some("5gf564".to_string()),
+            supergraph_was_updated: true,
+            subgraph_was_created: false,
+            subgraph_was_updated: true,
+            build_errors: BuildErrors::new(),
+            launch_url: Some(
+                "https://studio.apollographql.com/graph/mygraph/launches/launch-1".to_string(),
+            ),
+            launch_cli_copy: None,
+            launch_status: Some(LaunchStatus::COMPLETED),
+            launch_superseded: false,
+            downstream_launches: Vec::new(),
+        });
     }
 }

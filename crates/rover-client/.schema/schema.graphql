@@ -6800,6 +6800,10 @@ type PublishSubgraphsAsyncBuildResult {
   Human-readable text describing the launch result of the subgraph publish.
   """
   launchCliCopy: String
+  """
+  Whether this publish started a new launch. When false, the variant's build input and router config already matched its latest launch, and `launch` is that latest launch.
+  """
+  isNewLaunch: Boolean!
 }
 
 """Composition configuration exposed to the gateway."""

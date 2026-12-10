@@ -528,3 +528,162 @@ async fn e2e_test_rover_subgraph_publish_with_check_fails(
 
     variant.delete_now();
 }
+
+/// Publish with `--async` and return the process output with its parsed JSON.
+fn publish_async(graphref: &str, name: &str, schema: &std::path::Path) -> (Output, Value) {
+    let mut command = Command::new(cargo::cargo_bin!("rover"));
+    command.args(["subgraph", "publish", "--async", "--name", name, "--schema"]);
+    command.arg(schema);
+    command.args([
+        "--routing-url",
+        "https://placeholder.example.com/graphql",
+        "--client-timeout",
+        "120",
+        "--format",
+        "json",
+        graphref,
+    ]);
+    let output = command.output().expect("Could not run command");
+    let response = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
+        panic!(
+            "Could not parse publish response as JSON - stdout: {} stderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    (output, response)
+}
+
+/// The fields of an async publish's response that say what changed.
+fn publish_outcome(response: &Value) -> (Value, Value, Value, Value) {
+    let data = &response["data"];
+    (
+        data["subgraph_was_created"].clone(),
+        data["subgraph_was_updated"].clone(),
+        data["supergraph_was_updated"].clone(),
+        data["launch_status"].clone(),
+    )
+}
+
+/// Async publish reads what changed from the finished launch, so these cover
+/// what GraphOS actually returns for each case rather than what a mock assumes:
+/// a variant's first launch has no previous launch to diff against, and an
+/// unchanged publish reuses the latest launch instead of starting one.
+#[rstest]
+#[ignore]
+#[tokio::test(flavor = "multi_thread")]
+#[traced_test]
+async fn e2e_test_rover_subgraph_publish_async(
+    remote_supergraph_publish_test_variant_graphref: String,
+    test_artifacts_directory: PathBuf,
+) {
+    let variant = VariantUnderTest::new(&remote_supergraph_publish_test_variant_graphref);
+    let id = "publish-async-test-subgraph";
+    let seed_schema = test_artifacts_directory.join("subgraph/check_seed.graphql");
+    let temp = tempfile::tempdir().expect("Could not create temporary directory");
+    let changed_schema = temp.path().join("changed.graphql");
+    std::fs::write(
+        &changed_schema,
+        std::fs::read_to_string(&seed_schema).unwrap().replace(
+            "checkSeed: CheckSeedResult",
+            "checkSeed: CheckSeedResult\n  checkSeedCount: Int",
+        ),
+    )
+    .unwrap();
+
+    info!("Publishing {} to a new variant {}", id, variant.graphref());
+    let (output, created) = publish_async(variant.graphref(), id, &seed_schema);
+    assert!(output.status.success(), "first publish failed: {created}");
+    assert_eq!(
+        publish_outcome(&created),
+        (
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::String("COMPLETED".to_string())
+        ),
+        "first publish to a new variant: {created}"
+    );
+    assert!(created["data"]["api_schema_hash"].is_string(), "{created}");
+
+    info!("Publishing the same schema again");
+    let (output, unchanged) = publish_async(variant.graphref(), id, &seed_schema);
+    assert!(
+        output.status.success(),
+        "unchanged publish failed: {unchanged}"
+    );
+    assert_eq!(
+        publish_outcome(&unchanged),
+        (
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::Bool(false),
+            Value::String("COMPLETED".to_string())
+        ),
+        "unchanged publish: {unchanged}"
+    );
+    assert_eq!(
+        unchanged["data"]["api_schema_hash"],
+        created["data"]["api_schema_hash"]
+    );
+
+    info!("Publishing a changed schema");
+    let (output, updated) = publish_async(variant.graphref(), id, &changed_schema);
+    assert!(output.status.success(), "changed publish failed: {updated}");
+    assert_eq!(
+        publish_outcome(&updated),
+        (
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Bool(true),
+            Value::String("COMPLETED".to_string())
+        ),
+        "changed publish: {updated}"
+    );
+    assert_ne!(
+        updated["data"]["api_schema_hash"],
+        created["data"]["api_schema_hash"]
+    );
+
+    variant.delete_now();
+}
+
+/// Composition errors from an async publish come from the finished launch's
+/// build result, and are reported the way sync publish reports them: as `E029`
+/// build errors with no launch status, exiting 0. Republishing the same broken
+/// schema reuses the failed launch and reports the same errors.
+#[rstest]
+#[ignore]
+#[tokio::test(flavor = "multi_thread")]
+#[traced_test]
+async fn e2e_test_rover_subgraph_publish_async_reports_composition_errors(
+    remote_supergraph_publish_test_variant_graphref: String,
+    test_artifacts_directory: PathBuf,
+) {
+    let variant = VariantUnderTest::new(&remote_supergraph_publish_test_variant_graphref);
+    let seed_schema = test_artifacts_directory.join("subgraph/check_seed.graphql");
+
+    let (output, response) = publish_async(variant.graphref(), BASE_SUBGRAPH, &seed_schema);
+    assert!(output.status.success(), "base publish failed: {response}");
+
+    // The same schema under another name resolves `Query.checkSeed` from two
+    // subgraphs without `@shareable`, which fails composition.
+    let id = "publish-async-conflicting-subgraph";
+    for attempt in ["first", "repeated"] {
+        info!("Publishing a conflicting subgraph ({attempt})");
+        let (output, response) = publish_async(variant.graphref(), id, &seed_schema);
+        assert!(
+            output.status.success(),
+            "{attempt} publish with composition errors should exit 0: {response}"
+        );
+        assert_eq!(response["error"]["code"], "E029", "{attempt}: {response}");
+        assert_that!(response["error"].to_string()).contains("INVALID_FIELD_SHARING");
+        assert_eq!(
+            response["data"]["supergraph_was_updated"], false,
+            "{response}"
+        );
+        assert_eq!(response["data"]["launch_status"], Value::Null, "{response}");
+    }
+
+    variant.delete_now();
+}
