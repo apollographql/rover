@@ -394,7 +394,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
 ### 3.7 Bringing in the source variant's changes (goal 10)
 
 - **FR52**: `rover proposal merge-source <PROPOSAL_REF> --base-revision <REVISION_ID>` must bring the source variant's changes since the proposal's merge base into the proposal, as Studio's Pull changes and Save merge do. Rover reads GraphOS's merge result, a three-way merge of the proposal's current schemas, the source variant's current schemas, and the merge base, and saves the merged schemas as a merge revision. Rover never merges schemas itself. `--summary <TEXT>` is optional and defaults to `Merge from <GRAPH_ID>@<SOURCE_VARIANT>`.
-- **FR53**: **Already up to date.** If GraphOS reports nothing to bring in, Rover saves nothing, reports `merged: false`, and exits 0:
+- **FR53**: **Already up to date.** If GraphOS reports nothing to bring in, Rover saves nothing, reports `saved: false`, and exits 0:
 
   > `inventory@p-101` is already up to date with `inventory@current`.
 
@@ -402,10 +402,10 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
 - **FR54**: The base revision and status rules of `update` apply: FR43's concurrent-revision error, with the same no-retry rule, and FR45's refusal of a `closed` or `implemented` proposal.
 - **FR55**: **Conflicts.** If GraphOS's merge result reports conflicts, Rover saves nothing and fails with the merge-conflict error (§3.15). The error lists each conflict GraphOS reports, with its subgraph, schema coordinate, and message, and says how to resolve them:
 
-  > `products` has 2 conflicts between `inventory@p-101` and `inventory@current`: `Product.weight`: <GraphOS's message>; `Product.dimensions`: <GraphOS's message>. Nothing was saved. Resolve them and pass the result: `rover proposal merge-source inventory@p-101 --base-revision rev-9f… --name products --schema <PATH>`. To start from GraphOS's partial merge, add `--write-merged <DIR>`.
+  > `products` has 2 conflicts between `inventory@p-101` and `inventory@current`: `Product.weight`: <GraphOS's message>; `Product.dimensions`: <GraphOS's message>. Nothing was saved. Resolve them and run again with the result: `rover proposal merge-source inventory@p-101 --base-revision rev-9f… --name products --schema <PATH>`. To start from GraphOS's partial merge, first run the same command with `--write-merged <DIR>` and no schema options.
 
   `data.conflicts` is a list of `{ "subgraph", "coordinate", "message" }`. `coordinate` is `null` when GraphOS reports no location.
-- **FR56**: **Starting a resolution.** With `--write-merged <DIR>`, Rover saves nothing. It writes GraphOS's partial merge for each conflicting subgraph to `<DIR>/<NAME>.graphql`, creating the directory if needed, and reports the conflicts as FR55 does, with each file's path in `data.written_files`. It exits 1 with the merge-conflict error when there are conflicts, and 0 with `merged: false` when there are none. If a file Rover would write already exists, Rover writes none of the files, fails with the output-exists error (§3.15), and lists the files that exist, unless `--force` is given, so a caller's edited schemas aren't overwritten. Rover learns which subgraphs conflict from GraphOS's merge result, so this check runs after that request and before anything is written. The caller edits the files and passes them back as FR57 describes.
+- **FR56**: **Starting a resolution.** With `--write-merged <DIR>`, Rover saves nothing, so it can't be combined with schema inputs: passing both is a usage error, reported before any request. It writes GraphOS's partial merge for each conflicting subgraph to `<DIR>/<NAME>.graphql`, creating the directory if needed, and reports the conflicts as FR55 does, with each file's path in `data.written_files`. It exits 1 with the merge-conflict error when there are conflicts, and 0 with `saved: false` when there are none. If a file Rover would write already exists, Rover writes none of the files, fails with the output-exists error (§3.15), and lists the files that exist, unless `--force` is given, so a caller's edited schemas aren't overwritten. Rover learns which subgraphs conflict from GraphOS's merge result, so this check runs after that request and before anything is written. The caller edits the files and passes them back as FR57 describes.
 - **FR57**: **Resolutions.** A caller resolves conflicts by passing schemas in `update`'s two forms (FR39): `--name`/`--schema`/`--routing-url` for one subgraph, or `--config` with `--subgraph` for several. FR40's eligibility rules and FR41's usage errors apply. A supplied schema replaces GraphOS's partial merge for that subgraph. A schema is accepted only for a subgraph GraphOS reports in conflict. A schema for any other subgraph is refused with the subgraph-input-doesn't-apply error, reason `not_in_conflict` (§3.15), and nothing is saved, so `merge-source` can't be used to make proposal changes that skip `update`. If some conflicts are left unresolved, FR55's error is reported again for just those, and nothing is saved.
 - **FR58**: Waiting, exit codes, side effects, and git context work as for `update` (FR47–FR50), applied to the merge revision. The side-effect text is:
 
@@ -424,7 +424,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
       "proposal_id": "p-101",
       "graph_id": "inventory",
       "source_variant": "current",
-      "merged": true,
+      "saved": true,
       "status": "open",
       "revision_id": "rev-d4…",
       "base_revision_id": "rev-9f…",
@@ -438,6 +438,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
       "checks": [],
       "waited_seconds": 180,
       "side_effects": ["proposal_variant_updated"],
+      "skipped_subgraphs": [],
       "url": "https://studio.apollographql.com/graph/inventory/proposal/p-101/home",
       "success": true
     },
@@ -447,7 +448,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
 
   `skipped_subgraphs` is as FR51 defines it. With `--dry-run`, `would_merge` says whether a merge would save a revision, and `previewed_changes` lists `{ "subgraph", "patch" }` for each subgraph it would change; both are absent otherwise. With `--write-merged`, `written_files` lists the paths written (FR56), and is absent otherwise. `merged_subgraphs` lists every subgraph GraphOS's merge result changed. `resolved_subgraphs` lists those whose schemas the caller supplied. `status` is as FR51 defines it. `checks` and `launch` have FR20's shape, and `side_effects` follows FR51.
 
-- **FR103**: **Previewing.** With `--dry-run`, `rover proposal merge-source` reports what the merge would save and saves nothing. Rover reads GraphOS's merge result as FR52 describes and reports each subgraph the merge would change, with a patch of that change, and every conflict as FR55 does. It makes no change to any proposal and has no side effect visible to anyone else, so the proposal's latest revision is unchanged, no checks run, and no reviewer is notified. It exits 0 when the merge is clean, whether or not there is anything to bring in, and 1 with the merge-conflict error when there are conflicts, as without the option. In JSON, `data.merged` is `false` and `data.would_merge` is `true` when the merge would save a revision, and `false` otherwise. The text output says that nothing was saved and names the command to run without `--dry-run`. `--base-revision` is required, as FR52 requires, so the same command works with the option removed. `--dry-run` may be combined with `--write-merged`, which then writes the partial merges as FR56 describes. It can't be combined with schema inputs, because it saves nothing for them to resolve, and passing both is a usage error, reported before any request. The preview is a point in time: the source variant can change before the merge runs, so the help text says a merge may differ from its preview.
+- **FR103**: **Previewing.** With `--dry-run`, `rover proposal merge-source` reports what the merge would save and saves nothing. Rover reads GraphOS's merge result as FR52 describes and reports each subgraph the merge would change, with a patch of that change, and every conflict as FR55 does. It makes no change to any proposal and has no side effect visible to anyone else, so the proposal's latest revision is unchanged, no checks run, and no reviewer is notified. It exits 0 when the merge is clean, whether or not there is anything to bring in, and 1 with the merge-conflict error when there are conflicts, as without the option. In JSON, `data.saved` is `false` and `data.would_merge` is `true` when the merge would save a revision, and `false` otherwise. The text output says that nothing was saved and names the command to run without `--dry-run`. `--base-revision` is required, as FR52 requires, so the same command works with the option removed. `--dry-run` may be combined with `--write-merged`, which then writes the partial merges as FR56 describes. It can't be combined with schema inputs, because it saves nothing for them to resolve, and passing both is a usage error, reported before any request. The preview is a point in time: the source variant can change before the merge runs, so the help text says a merge may differ from its preview.
 
 ### 3.8 Rewording the title and description (G4)
 
@@ -585,7 +586,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
   For `not_run` the first sentence is "Checks didn't run on `rev-9f…`." and the suggestion is to re-run them in Studio. The JSON error carries `check_state`. The help text for `--ignore-pending-checks` must say it covers checks that are still running and checks that didn't run.
 - **FR79**: An approval made with `--ignore-pending-checks` must repeat the warning in its output, in text and as `data.warnings`, so the risk is on record wherever the output ends up. If checks turn out to have failed, `--ignore-pending-checks` alone doesn't also confirm them: a revision whose check state is `failed` at submit time needs `--confirm-failed-checks`.
 - **FR80**: `--reject` requires no confirmation and is subject to FR76 only.
-- **FR81**: GraphOS's reviewer rules apply unchanged, including when it lets an author review. A caller GraphOS refuses because they aren't a requested reviewer, or because they're the proposal's author, gets the permission error of §3.15 with GraphOS's message. A credential that can't be a requested reviewer, such as a graph API key, is refused the same way.
+- **FR81**: GraphOS's reviewer rules apply unchanged, including when it lets an author review. A caller GraphOS refuses, because they aren't a requested reviewer or because of its other reviewer rules, gets the permission error of §3.15 with GraphOS's message. A credential that can't be a requested reviewer, such as a graph API key, is refused the same way.
 - **FR82**: Submitting a review again replaces the caller's earlier review, as GraphOS does. Running the same command twice leaves one review.
 - **FR83**: An approval must state its effect, and whether it made the proposal approved:
 
@@ -630,7 +631,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
 
   | Error | Code | `details.reason` |
   |---|---|---|
-  | Permission | existing E033 | `permission_denied` (GraphOS refused, FR92); `not_requested_reviewer` †, `author_cannot_review` † (FR81) |
+  | Permission | existing E033 | `permission_denied` (GraphOS refused, FR92); `not_requested_reviewer` † (FR81) |
   | Confirmation required | existing E062 | `failed_checks` (FR77); `checks_not_passed` (FR78) |
   | Subgraph not found | existing E009 | none (FR26) |
   | Composition failed | existing E027 | none. A revision saved but didn't compose: FR49's exit 5, with `data.saved: true` |
@@ -645,7 +646,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
 - **FR91**: Rover infers anything marked † only from state it has read, never from GraphOS's message text:
   - **Concurrent revision**: the latest revision Rover read just before saving isn't the base revision, or GraphOS refused the save and the latest revision Rover reads after the refusal isn't the base revision.
   - **Status can't take the action**: GraphOS refused, and the status Rover read before the write is `closed` or `implemented` for `update` or `merge-source`, or the requested transition for `set-status`.
-  - **Reviewer rules**: GraphOS refused a review and the caller is the proposal's author. "Not a requested reviewer" is inferred only once requested reviewers can be read (FR18); until then that refusal is E033 with `permission_denied`, or unclassified, with GraphOS's message.
+  - **Reviewer rules**: "Not a requested reviewer" is inferred only when GraphOS refused a review, requested reviewers can be read (FR18), and the caller isn't among them; until then that refusal is E033 with `permission_denied`, or unclassified, with GraphOS's message. Rover has nothing to tell an author's refusal from any other permission refusal, so it is reported as `permission_denied` with GraphOS's message.
 - **FR92**: A permission refusal must name the action and the graph, and carry GraphOS's message unchanged:
 
   > You don't have permission to create proposals on graph `inventory`: <GraphOS's message>. Run `rover auth whoami` to see which credential Rover used.
@@ -727,10 +728,10 @@ Given a proposal opened with `set-status ... open`, when the last required revie
 When `set-status inventory@p-101 approved` runs, then it exits 1 with the status error, no request is made, and nothing changes.
 
 **Merging brings upstream changes in**
-Given `inventory@current` added `Review.rating` after `p-101` branched, and `p-101` doesn't touch `reviews`, when `rover proposal merge-source inventory@p-101 --base-revision rev-9f… --format json` runs, then `data.merged` and `data.is_merge` are `true`. `describe` then reports `source_variant_changed: false`, and `diff` shows only `Product.weight`, with no warning.
+Given `inventory@current` added `Review.rating` after `p-101` branched, and `p-101` doesn't touch `reviews`, when `rover proposal merge-source inventory@p-101 --base-revision rev-9f… --format json` runs, then `data.saved` and `data.is_merge` are `true`. `describe` then reports `source_variant_changed: false`, and `diff` shows only `Product.weight`, with no warning.
 
 **A merge can be previewed**
-Given `inventory@current` added `Review.rating` after `p-101` branched, when `rover proposal merge-source inventory@p-101 --base-revision rev-9f… --dry-run --format json` runs, then `data.merged` is `false`, `data.would_merge` is `true`, `data.previewed_changes` names the changed subgraph with its patch, the exit code is 0, and the proposal's latest revision is still `rev-9f…`. Given a conflict, when the same command runs, then it exits 1 with the merge-conflict code and nothing is saved. When it runs with a `--schema` input, then it's a usage error and no request is made.
+Given `inventory@current` added `Review.rating` after `p-101` branched, when `rover proposal merge-source inventory@p-101 --base-revision rev-9f… --dry-run --format json` runs, then `data.saved` is `false`, `data.would_merge` is `true`, `data.previewed_changes` names the changed subgraph with its patch, the exit code is 0, and the proposal's latest revision is still `rev-9f…`. Given a conflict, when the same command runs, then it exits 1 with the merge-conflict code and nothing is saved. When it runs with a `--schema` input, then it's a usage error and no request is made.
 
 **A merge conflict needs a resolution**
 Given both `p-101` and `inventory@current` changed `products` in ways GraphOS can't merge, when `merge-source` runs with no schemas, then it exits 1 with the merge-conflict code, `data.conflicts` names `products`, and nothing is saved. When it runs again with `--name products --schema ./products.resolved.graphql`, then the merge revision is saved. When it runs with `--name reviews --schema ./reviews.graphql` instead, then it exits 1 with the subgraph-input-doesn't-apply code and `details.reason` `not_in_conflict` and nothing is saved. When it runs with `--write-merged ./merge`, then `./merge/products.graphql` holds GraphOS's partial merge, `data.written_files` names it, nothing is saved, and the exit code is 1.
