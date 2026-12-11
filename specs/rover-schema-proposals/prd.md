@@ -79,7 +79,7 @@ Agents are a primary audience for these commands, not an afterthought. They diff
 1. **First release: the authoring loop.** Goals 1–3, plus the implementation fields that goal 6 adds to describe, with the agent requirements in section 5, since they make up the loop both CI and coding agents need: find or create a proposal, revise it from local files, and read its status. That includes the side-effect reporting in section 5, because saving a revision is already visible to the proposal's reviewers. The Rover agent skill update ships with it. Retry-safe creation ships when the creation-key dependency lands and doesn't hold up this release (section 9).
 2. **Second release: the rest of the lifecycle.** Goals 4 and 5: status, title, and description changes, and reviewers and reviews. They're grouped because, unlike the first release, they act on a proposal's governance: they decide who reviews it, record approvals, and move it between statuses. They also need user credentials more often than the first release does, since reviewing and managing reviewers are tied to a person, so the credential guidance from the first release is extended to cover them.
 3. **Later, if wanted: comments.** Adding, editing, and deleting comments are useful to agents, but they're conversation rather than lifecycle and can follow once the first two releases are in use.
-4. **When the API dependency lands: updating.** Goal 10 ships once the Platform API exposes the merge. It doesn't hold up either release.
+4. **When the API dependency lands: merging the source variant's changes.** Goal 10 ships once the Platform API exposes the merge. It doesn't hold up either release.
 
 ## 8. Success metrics
 

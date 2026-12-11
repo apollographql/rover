@@ -591,7 +591,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
 
   > Approved `rev-9f…` of `inventory@p-101` as Grace Hopper. The proposal is now approved.
 
-  or "The proposal needs more approvals before it's approved." The help text must say an approval is recorded as the credential owner's and counts toward the graph's required approvals. GraphOS doesn't expose the approvals a proposal has or needs, so the output leaves out the counts (`approvals` and `approvals_required`) until it does, and adds them then, as FR19 allows; it doesn't report `null`.
+  or "The proposal needs more approvals before it's approved." The help text must say an approval is recorded as the credential owner's and counts toward the graph's required approvals. GraphOS doesn't expose the approvals a proposal has or needs, so the output leaves out the counts (`approvals` and `approvals_required`) until it does, and adds them then, as FR94 allows; it doesn't report `null`.
 - **FR84**: The JSON payload is:
 
   ```json
@@ -637,7 +637,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
   | Proposal lookup | new | `not_found`; `ambiguous_key` (FR32) |
   | Revision out of date | new | `concurrent_revision` † (FR43); `existing_proposal` (FR32); `stale_review` (FR76) |
   | Status can't take this action | new | none † (FR45, FR54, FR63); also FR62's refusals of `approved` and `implemented` |
-  | Update conflict | new | none (FR55) |
+  | Merge conflict | new | none (FR55) |
   | Output exists | new | none (FR56) |
   | Subgraph input doesn't apply | new | `no_changes` (FR31); `not_in_conflict` (FR57) |
 
@@ -651,7 +651,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
   > You don't have permission to create proposals on graph `inventory`: <GraphOS's message>. Run `rover auth whoami` to see which credential Rover used.
 
 - **FR93**: Usage errors are reported the same way Rover reports any invalid argument and are always detected before any request.
-- **FR94**: Every command supports `--format json` through the standard `{"json_version", "data", "error"}` envelope. Every timestamp is an RFC 3339 string in UTC. Statuses, decisions, and check states are the lowercase values in §2. Outcomes are fields, never only text in a message.
+- **FR94**: Every command supports `--format json` through the standard `{"json_version", "data", "error"}` envelope. Every timestamp is an RFC 3339 string in UTC. Statuses, decisions, and check states are the lowercase values in §2. Outcomes are fields, never only text in a message. Fields may be added to any payload later without changing `json_version`, so consumers ignore fields they don't know.
 
 ### 3.16 Non-interactive behavior (§5.1)
 
@@ -726,7 +726,7 @@ Given a proposal opened with `set-status ... open`, when the last required revie
 **Approved and implemented can't be set directly**
 When `set-status inventory@p-101 approved` runs, then it exits 1 with the status error, no request is made, and nothing changes.
 
-**Updating brings upstream changes in**
+**Merging brings upstream changes in**
 Given `inventory@current` added `Review.rating` after `p-101` branched, and `p-101` doesn't touch `reviews`, when `rover proposal merge-source inventory@p-101 --base-revision rev-9f… --format json` runs, then `data.merged` and `data.is_merge` are `true`. `describe` then reports `source_variant_changed: false`, and `diff` shows only `Product.weight`, with no warning.
 
 **A merge can be previewed**
@@ -771,7 +771,7 @@ Decisions taken while drafting, resolving the PRD's "resolve in the spec" questi
 - **`merge-source` can preview with `--dry-run`** (FR103). Studio shows the merge before saving it. Rover's one-call form saves by default, as `update` does, so a CI job or agent gets a complete result without a confirmation step, and `--dry-run` restores the preview: conflicts and changes are visible before a revision exists that runs checks and is seen by reviewers. A preview isn't a guarantee, because the source variant can move before the real run.
 - **Rover applies GraphOS's permissions as they are** (FR89), resolving the PRD's credential-types question. GraphOS decides by the caller's role on the graph, whether it authored the proposal, and whether it's a requested reviewer, not by credential type, so Rover checks none of these. Every credential Rover supports works the same way, including `rover auth login` grants, device-code grants, and client-credential pairs. A graph API key can create proposals and update the ones it created; only requested reviewers, who are always users, can review.
 - **Publishing doesn't report implemented proposals** (FR85), resolving the PRD's question on timing. GraphOS matches a publish to proposals asynchronously, after the launch, with no signal that matching has finished, so Rover could never tell "no proposal was implemented" from "not matched yet". It also can't read which variant implements a graph's proposals. `describe` reports what GraphOS has matched, which is always correct. Publish-time reporting can follow if the Platform API reports a launch's implemented proposals and when matching is done.
-- **Plan and graph-type refusals are GraphOS's message, not a Rover code** (FR90). GraphOS signals a missing plan as an ordinary permission error and doesn't expose the plan, so Rover can't tell it from a role refusal without parsing message text. GraphOS's message already says what's wrong.
+- **A plan refusal is a permission error and a graph-type refusal is unclassified; neither gets a reason of its own** (FR90). GraphOS signals a missing plan as an ordinary permission error and doesn't expose the plan, so Rover reports it as E033 `permission_denied` with GraphOS's message, because it can't tell it from a role refusal without parsing message text. GraphOS's message already says what's wrong.
 - **The base revision is required on `update` and `review`** (FR39, FR75). Making it optional would make the unsafe form the easy one. A caller always has it: `create` returns it and `describe` reports it.
 - **Revisions carry git context like publishes** (FR47). Reviewers can trace a revision to a commit, and Rover already detects it for checks and publishes. The `revision` argument GraphOS requires is unused by the registry, so Rover sends it as `subgraph publish` does and doesn't expose it; the commit is carried by the git context.
 - **Agent attribution is the caller's** (§5). Rover can't tell an agent from a script and the PRD rules out detecting one. The summary, description, and review comment are already free text; Apollo's Rover agent skill should tell agents to say they made the change there.
