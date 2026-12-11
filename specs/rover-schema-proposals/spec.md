@@ -10,7 +10,7 @@ It describes what Rover must do under which conditions and the exact user-facing
 
 Two things are deliberately outside it:
 
-- **Authorization** is the Platform API's. Rover never decides whether a caller may create, edit, review, or change the status of a proposal. It reports the server's decision consistently (§3.15). The one exception is the guards Rover adds on top of a review (§3.12), which only ever make Rover refuse something GraphOS would have allowed, never the reverse.
+- **Authorization** is the Platform API's. Rover never decides whether a caller may create, edit, review, or change the status of a proposal. It reports the server's decision consistently (§3.15). The one authorization-related exception is the guards Rover adds on top of a review (§3.12), which only ever make Rover refuse something GraphOS would have allowed, never the reverse.
 - **Credential resolution** is unchanged. Proposal commands authenticate the same way every other Platform API command does.
 
 Parts of this contract depend on small additions to the public Platform API, each exposing something GraphOS already has. §3.17 states what a release does until each lands, and §7 lists them.
@@ -46,7 +46,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
   | `rover proposal diff <PROPOSAL_REF>` | reads | Prints the proposal's schema changes as a patch. |
   | `rover proposal create <GRAPH_REF>` | writes | Creates a proposal from a source variant and saves your local subgraph schemas as its first revision. |
   | `rover proposal update <PROPOSAL_REF>` | writes | Saves your local subgraph schemas as a new revision of an existing proposal, then waits for checks. |
-  | `rover proposal merge-source <PROPOSAL_REF>` | writes | Brings the proposal up-to-date with any drift in the source variant in GraphOS. Changes nothing on your disk unless you pass `--write-merged`. Takes your schemas only to resolve conflicts. With `--dry-run`, previews the update and saves nothing. |
+  | `rover proposal merge-source <PROPOSAL_REF>` | writes | Brings the proposal up-to-date with any drift in the source variant in GraphOS. Changes nothing on your disk unless you pass `--write-merged`. Takes your schemas only to resolve conflicts. With `--dry-run`, previews the merge and saves nothing. |
   | `rover proposal reword <PROPOSAL_REF>` | writes | Changes the title or description. Never touches schemas, so it makes no revision and runs no checks. |
   | `rover proposal set-status <PROPOSAL_REF> <STATUS>` | writes | Moves the proposal between `draft`, `open`, and `closed`. |
   | `rover proposal reviewers list <GRAPH_ID>` | reads | Finds the reviewer IDs you can request. |
@@ -55,7 +55,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
 
   Each write command answers one question: whose schemas change, and where do they come from? `create` and `update` save schemas you wrote, as a new proposal's first revision and as a new revision of an existing one. `merge-source` saves schemas GraphOS merged from the source variant, plus any conflict resolutions you supply. `reword`, `set-status`, `reviewers update`, and `review` change no schemas at all.
 - **FR2**: `list`, `describe`, `diff`, `reviewers list`, and `merge-source --dry-run` (FR103) must make no change to any proposal, review, reviewer list, or status, and must have no side effect visible to anyone else.
-- **FR3**: Each write command performs one kind of change. Creating a proposal includes saving its first revision, because a proposal never exists without changes. A `merge-source` run's resolved schemas are part of the merge it saves, not a separate change. Approving and rejecting are reachable only through `review`. No other command records a review.
+- **FR3**: Each write command performs one kind of change. Creating a proposal includes saving its first revision, because a successful create always includes its first revision. A `merge-source` run's resolved schemas are part of the merge it saves, not a separate change. Approving and rejecting are reachable only through `review`. No other command records a review.
 - **FR4**: Every command accepts the same authentication, profile, and output options as other Platform API commands, and `--format json`. Files follow Rover's existing conventions:
   - **Output:** every command writes its output, text or JSON, to stdout, or to the file named by the global `--output <PATH>` option. With `--output`, stdout stays empty and stderr gets Rover's usual confirmation line. No proposal command has its own output-file option.
   - **Input:** every option that reads a file takes a path, or `-` to read stdin, as `rover subgraph publish --schema` and `rover supergraph compose --config` do. At most one option in an invocation may read stdin; passing `-` to two is a usage error. An unreadable input file is a usage error, reported before any request.
@@ -190,7 +190,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
   }
   ```
 
-  `checks[].task` is one of `composition`, `operations`, `lint`, `proposals`, `filter`, `downstream`, or `custom`. A task type that Rover doesn't recognize is reported as `other` with its state rather than dropped, so `check_state` and `checks` never disagree. `checks[].state` is a check-task state from §2. `launch.state` is one of `initiated`, `completed`, `failed`, or `superseded`. `launch` is `null` when the revision has no launch; `composition` is `null` while the launch is pending.
+  `checks[].task` is one of `composition`, `operations`, `lint`, `proposals`, `filter`, `downstream`, or `custom`. A task type that Rover doesn't recognize is reported as `other` with its state rather than dropped, so `check_state` and `checks` never disagree. Examples elsewhere in this spec show `checks` as `[]` for brevity. `checks[].state` is a check-task state from §2. `launch.state` is one of `initiated`, `completed`, `failed`, or `superseded`. `launch` is `null` when the revision has no launch; `composition` is `null` while the launch is pending.
 
 ### 3.4 Diffing a proposal (G3, §5.7)
 
@@ -208,7 +208,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
 
   > The source variant has changed since this proposal was created, or Rover can't tell whether it has. This diff includes those changes, shown as if the proposal had reverted them. Run `rover proposal merge-source` first for a diff of only the proposal's changes.
 
-- **FR24**: The diff reflects exactly one revision, reported as `revision_id`. If a new revision is saved while Rover is reading, Rover reads again once. If the latest revision changes again, Rover fails with the concurrent-revision error and prints no patch. A caller who reviews a diff can then pass its `revision_id` to `review --revision`, knowing it's the revision they read.
+- **FR24**: The diff reflects exactly one revision, reported as `revision_id` (in text output, on stderr, so stdout stays the patch alone). If a new revision is saved while Rover is reading, Rover reads again once. If the latest revision changes again, Rover fails with the concurrent-revision error and prints no patch. A caller who reviews a diff can then pass its `revision_id` to `review --revision`, knowing it's the revision they read.
 - **FR25**: A routing-URL change isn't part of the patch. Text output reports it on stderr:
 
   > `products` routing URL: `https://old…` → `https://new…`
@@ -252,7 +252,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
   }
   ```
 
-  `change` is `modified`, `added`, `removed`, or `unchanged`. `unchanged` appears for every subgraph named with `--subgraph` that the proposal doesn't change, so a caller never has to infer it from absence. `routing_url` is `{ "from": …, "to": … }` when the URL changed, otherwise `null`. `base` is always `source_variant_current` in this spec. The field exists so a later release can diff against the branch point without changing the shape. With `--format json --output <PATH>`, this payload is written to the file, as for any other command.
+  `change` is `modified`, `added`, `removed`, or `unchanged`. `unchanged` appears for every subgraph named with `--subgraph` that the proposal doesn't change, so a caller never has to infer it from absence. `routing_url` is `{ "from": …, "to": … }` when the URL changed, otherwise `null`. `warnings` repeats every warning FR23 and FR25 print on stderr. `base` is always `source_variant_current` in this spec. The field exists so a later release can diff against the branch point without changing the shape. With `--format json --output <PATH>`, this payload is written to the file, as for any other command.
 
 ### 3.5 Creating a proposal (G2, §5.4)
 
@@ -445,7 +445,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
   }
   ```
 
-  `merged_subgraphs` lists every subgraph GraphOS's merge result changed. `resolved_subgraphs` lists those whose schemas the caller supplied. `status` is as FR51 defines it. `checks` and `launch` have FR20's shape, and `side_effects` follows FR51.
+  `skipped_subgraphs` is as FR51 defines it. With `--dry-run`, `would_merge` says whether a merge would save a revision, and `previewed_changes` lists `{ "subgraph", "patch" }` for each subgraph it would change; both are absent otherwise. With `--write-merged`, `written_files` lists the paths written (FR56), and is absent otherwise. `merged_subgraphs` lists every subgraph GraphOS's merge result changed. `resolved_subgraphs` lists those whose schemas the caller supplied. `status` is as FR51 defines it. `checks` and `launch` have FR20's shape, and `side_effects` follows FR51.
 
 - **FR103**: **Previewing.** With `--dry-run`, `rover proposal merge-source` reports what the merge would save and saves nothing. Rover reads GraphOS's merge result as FR52 describes and reports each subgraph the merge would change, with a patch of that change, and every conflict as FR55 does. It makes no change to any proposal and has no side effect visible to anyone else, so the proposal's latest revision is unchanged, no checks run, and no reviewer is notified. It exits 0 when the merge is clean, whether or not there is anything to bring in, and 1 with the merge-conflict error when there are conflicts, as without the option. In JSON, `data.merged` is `false` and `data.would_merge` is `true` when the merge would save a revision, and `false` otherwise. The text output says that nothing was saved and names the command to run without `--dry-run`. `--base-revision` is required, as FR52 requires, so the same command works with the option removed. `--dry-run` may be combined with `--write-merged`, which then writes the partial merges as FR56 describes. It can't be combined with schema inputs, because it saves nothing for them to resolve, and passing both is a usage error, reported before any request. The preview is a point in time: the source variant can change before the merge runs, so the help text says a merge may differ from its preview.
 
@@ -573,7 +573,7 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
     > Checks failed on `rev-9f…`: operations, lint. Approving counts toward the approvals this proposal needs, and can make it approved. Approve anyway? [y/N]
 
     Anything but `y` or `yes` cancels: nothing is recorded and the command exits 1 with the confirmation error, reason `failed_checks`.
-  - Otherwise — not a terminal, or `--format json` — without `--confirm-failed-checks`, Rover fails with the confirmation-required error, reason `failed_checks` (§3.15), before any write, listing the failed tasks as a field and naming the option:
+  - Otherwise — not a terminal, or `--format json` — without `--confirm-failed-checks`, Rover fails with the confirmation-required error, reason `failed_checks` (§3.15), before any write, listing the failed tasks in `error.details.failed_checks` and naming the option:
 
     > Checks failed on `rev-9f…`: operations, lint. Nothing was recorded. To approve anyway, pass `--confirm-failed-checks`.
 
@@ -619,13 +619,13 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
 
 ### 3.14 Help text and discoverability (G9, §5.9)
 
-- **FR86**: Every command's help text must describe what it does, every option, whether it reads or writes, its side effects (FR50, FR65, FR83).
+- **FR86**: Every command's help text must describe what it does, every option, whether it reads or writes, its side effects (FR50, FR58, FR65, FR83).
 - **FR87**: The help text for `proposal` must describe the editing workflow end to end: `list` or `create`, `describe` for the latest revision, `diff` to see its changes as a patch, `rover subgraph fetch <GRAPH_ID>@<PROPOSAL_ID>` to get the schemas, local editing with `rover supergraph compose` and `rover subgraph lint`, and `update` to save.
 - **FR88**: The documentation for `rover subgraph fetch` and `rover subgraph publish` must stop saying that proposals can only be edited in Studio, and point to `rover proposal update`.
 
 ### 3.15 Errors (§5.3, G8)
 
-- **FR89**: Rover must not evaluate roles, credential types, authorship, reviewer requests, or plan entitlement itself. GraphOS decides all of these, the same way for every credential Rover supports. Rover's only checks of its own are FR76–FR78, which refuse a review GraphOS would accept.
+- **FR89**: Rover must not evaluate roles, credential types, authorship, reviewer requests, or plan entitlement itself. GraphOS decides all of these, the same way for every credential Rover supports. Rover's only checks of its own about who may do what are FR76–FR78, which refuse a review GraphOS would accept. Its other checks (FR31, FR42, FR43, FR57, FR62) concern the caller's input and the state Rover read, never who the caller is.
 - **FR90**: Every failure has a stable error code, surfaced as `error.code` in JSON output and in the printed error, and documented in the generated error reference. Failures of the same kind share a code, reusing one Rover already has where it fits, and a stable `error.details.reason` tells them apart. The message differs per failure. GraphOS reports only not-found, permission, validation, and proposal-creation errors, so the codes and reasons marked † are inferred from what Rover read just before the write (FR91).
 
   | Error | Code | `details.reason` |
@@ -651,13 +651,13 @@ Requirements are tagged with the PRD goal or §5 requirement they realize, e.g. 
   > You don't have permission to create proposals on graph `inventory`: <GraphOS's message>. Run `rover auth whoami` to see which credential Rover used.
 
 - **FR93**: Usage errors are reported the same way Rover reports any invalid argument and are always detected before any request.
-- **FR94**: Every command supports `--format json` through the standard `{"json_version", "data", "error"}` envelope. Every timestamp is an RFC 3339 string in UTC. Statuses, decisions, and check states are the lowercase values in §2. Outcomes are fields, never only text in a message. Fields may be added to any payload later without changing `json_version`, so consumers ignore fields they don't know.
+- **FR94**: Every command supports `--format json` through the standard `{"json_version", "data", "error"}` envelope. Every timestamp is an RFC 3339 string in UTC. Statuses, decisions, and check states are the lowercase values in §2. Outcomes are fields, never only text in a message. Fields may be added to any payload later without changing `json_version`, so consumers ignore fields they don't know. `describe` is the exception FR19 describes: it gains only the fields FR19 names.
 
 ### 3.16 Non-interactive behavior (§5.1)
 
 - **FR95**: No proposal command opens a browser.
 - **FR96**: FR77's prompt is the only prompt any proposal command shows, and only in an interactive terminal with text output. No command waits for keyboard input otherwise.
-- **FR97**: Every input can be given by option or file. A missing required input is an immediate usage error naming it.
+- **FR97**: Every input can be given by option or file; credentials and other global settings also come from the environment, as for every Rover command. A missing required input is an immediate usage error naming it.
 
 ### 3.17 Availability while an API dependency is open
 
@@ -709,7 +709,7 @@ Given `inventory@p-101` adds `Product.weight` to `products`, when `rover proposa
 Given a reviewer's agent described `rev-9f…` and a new revision `rev-b2…` was saved before the person confirmed, when `review inventory@p-101 --revision rev-9f… --approve` runs, then it exits 1 with the revision-out-of-date code and `details.reason` `stale_review` and no review is recorded.
 
 **Failed checks need confirmation, never silently**
-Given `rev-9f…`'s operations check failed, when `review ... --approve --format json` runs, then it exits 1 with the confirmation-required code and `details.reason` `failed_checks`, `error` lists `operations`, and no review is recorded. When it runs again with `--confirm-failed-checks`, then the approval is recorded.
+Given `rev-9f…`'s operations check failed, when `review ... --approve --format json` runs, then it exits 1 with the confirmation-required code and `details.reason` `failed_checks`, `error.details.failed_checks` lists `operations`, and no review is recorded. When it runs again with `--confirm-failed-checks`, then the approval is recorded.
 
 **Pending checks block approval even in a terminal**
 Given checks on `rev-9f…` are still running, when `review ... --approve` runs in an interactive terminal, then there's no prompt, it exits 1 with the confirmation-required code and `details.reason` `checks_not_passed`, and nothing is recorded. With `--ignore-pending-checks`, the approval is recorded and the output repeats the warning in `data.warnings`.
@@ -718,7 +718,7 @@ Given checks on `rev-9f…` are still running, when `review ... --approve` runs 
 Given `rev-9f…`'s checks failed, when `review ... --reject --comment "Needs a default"` runs outside a terminal, then the rejection is recorded and the exit code is 0.
 
 **Reviewing with a graph API key is refused by GraphOS**
-Given `APOLLO_KEY` holds a graph API key, which can't be a requested reviewer, when `review ... --approve` runs, then it exits 1 with the permission code, `details.reason` `permission_denied`, and GraphOS's message, and no review is recorded.
+Given `APOLLO_KEY` holds a graph API key, which can't be a requested reviewer, when `review ... --approve` runs, then it exits 1 with the permission code, `details.reason` `permission_denied` (`not_requested_reviewer` once requested reviewers can be read, FR91), and GraphOS's message, and no review is recorded.
 
 **Reaching approved and implemented from Rover**
 Given a proposal opened with `set-status ... open`, when the last required reviewer runs `review ... --approve`, then `data.became_approved` is `true`. When its change is then published to the implementation variant with `rover subgraph publish inventory@current --name products --schema ./products.graphql`, then once GraphOS has matched the launch, `describe inventory@p-101 --format json` reports `status` `implemented` and `implementation.state` `full`.
@@ -730,7 +730,7 @@ When `set-status inventory@p-101 approved` runs, then it exits 1 with the status
 Given `inventory@current` added `Review.rating` after `p-101` branched, and `p-101` doesn't touch `reviews`, when `rover proposal merge-source inventory@p-101 --base-revision rev-9f… --format json` runs, then `data.merged` and `data.is_merge` are `true`. `describe` then reports `source_variant_changed: false`, and `diff` shows only `Product.weight`, with no warning.
 
 **A merge can be previewed**
-Given `inventory@current` added `Review.rating` after `p-101` branched, when `rover proposal merge-source inventory@p-101 --base-revision rev-9f… --dry-run --format json` runs, then `data.merged` is `false`, `data.would_merge` is `true`, the changed subgraph and its patch are reported, the exit code is 0, and the proposal's latest revision is still `rev-9f…`. Given a conflict, when the same command runs, then it exits 1 with the merge-conflict code and nothing is saved. When it runs with a `--schema` input, then it's a usage error and no request is made.
+Given `inventory@current` added `Review.rating` after `p-101` branched, when `rover proposal merge-source inventory@p-101 --base-revision rev-9f… --dry-run --format json` runs, then `data.merged` is `false`, `data.would_merge` is `true`, `data.previewed_changes` names the changed subgraph with its patch, the exit code is 0, and the proposal's latest revision is still `rev-9f…`. Given a conflict, when the same command runs, then it exits 1 with the merge-conflict code and nothing is saved. When it runs with a `--schema` input, then it's a usage error and no request is made.
 
 **A merge conflict needs a resolution**
 Given both `p-101` and `inventory@current` changed `products` in ways GraphOS can't merge, when `merge-source` runs with no schemas, then it exits 1 with the merge-conflict code, `data.conflicts` names `products`, and nothing is saved. When it runs again with `--name products --schema ./products.resolved.graphql`, then the merge revision is saved. When it runs with `--name reviews --schema ./reviews.graphql` instead, then it exits 1 with the subgraph-input-doesn't-apply code and `details.reason` `not_in_conflict` and nothing is saved. When it runs with `--write-merged ./merge`, then `./merge/products.graphql` holds GraphOS's partial merge, `data.written_files` names it, nothing is saved, and the exit code is 1.
@@ -746,7 +746,7 @@ For every `list`, `describe`, `diff`, and `reviewers list` invocation in this se
 Everything in PRD §6 applies. In addition:
 
 - **No automatic retry of a concurrent revision.** Rover never rereads and resaves on the caller's behalf (§6).
-- **No reviewer lookup by name or email.** `reviewers update` takes user IDs; `reviewers list` is how a caller finds them (§3.10).
+- **No name or email resolution inside `reviewers update`.** It takes user IDs; `reviewers list`, with `--search`, is how a caller finds them (§3.10).
 - **No agent marker.** Rover doesn't tag proposals, revisions, or reviews as agent-made (§6).
 - **No new telemetry signal for agents.** Proposal commands are counted like any other command (§6).
 
@@ -773,7 +773,7 @@ Decisions taken while drafting, resolving the PRD's "resolve in the spec" questi
 - **Publishing doesn't report implemented proposals** (FR85), resolving the PRD's question on timing. GraphOS matches a publish to proposals asynchronously, after the launch, with no signal that matching has finished, so Rover could never tell "no proposal was implemented" from "not matched yet". It also can't read which variant implements a graph's proposals. `describe` reports what GraphOS has matched, which is always correct. Publish-time reporting can follow if the Platform API reports a launch's implemented proposals and when matching is done.
 - **A plan refusal is a permission error and a graph-type refusal is unclassified; neither gets a reason of its own** (FR90). GraphOS signals a missing plan as an ordinary permission error and doesn't expose the plan, so Rover reports it as E033 `permission_denied` with GraphOS's message, because it can't tell it from a role refusal without parsing message text. GraphOS's message already says what's wrong.
 - **The base revision is required on `update` and `review`** (FR39, FR75). Making it optional would make the unsafe form the easy one. A caller always has it: `create` returns it and `describe` reports it.
-- **Revisions carry git context like publishes** (FR47). Reviewers can trace a revision to a commit, and Rover already detects it for checks and publishes. The `revision` argument GraphOS requires is unused by the registry, so Rover sends it as `subgraph publish` does and doesn't expose it; the commit is carried by the git context.
+- **Revisions carry git context like publishes** (FR47). Reviewers can trace a revision to a commit, and Rover already detects it for checks and publishes. Rover exposes no revision-identifier option; the commit is carried by the git context.
 - **Agent attribution is the caller's** (§5). Rover can't tell an agent from a script and the PRD rules out detecting one. The summary, description, and review comment are already free text; Apollo's Rover agent skill should tell agents to say they made the change there.
 - **Agent adoption is measured by the PRD's agent evaluations and the agent skill's own usage**, not by a new telemetry signal. Adding one would need its own review under the telemetry PRD's privacy rules and isn't needed to ship.
 - **Rover uses the Platform API's terms for statuses, decisions, and check states**, lowercased (FR94), the same values the GraphOS MCP server's proposal tools are built on. The Rover team checks consistency with those tools by review when either changes; a shared test is out of proportion to the surface.
