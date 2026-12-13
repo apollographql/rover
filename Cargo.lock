@@ -339,9 +339,9 @@ dependencies = [
 
 [[package]]
 name = "apollo-http-client"
-version = "0.7.8"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "58f083fa753ded0b2362b67b2d1bb7332607444533271850d273e5683db397fd"
+checksum = "18880822487016de83f69f4491d09adac28a9a3a0a864c5919c9083babaeaeba"
 dependencies = [
  "apollo-configuration",
  "apollo-errors",
@@ -377,9 +377,9 @@ dependencies = [
 
 [[package]]
 name = "apollo-http-shared"
-version = "0.3.1"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "81fd9a8965a123a8a1991fc443ef1ab6be12e1c413f8cbdbbf1af41524425d23"
+checksum = "27c3e5ef39de9816cf1227e0525bd798dca9ff6436253e8fb0d64bf5416ac0f3"
 dependencies = [
  "apollo-opentelemetry",
  "bytes",
@@ -418,9 +418,9 @@ dependencies = [
 
 [[package]]
 name = "apollo-opentelemetry"
-version = "0.13.0"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe2b5767cfc1416f506d402da550b261d0cae867640f603900b6aacc55274b23"
+checksum = "ed0a4af53895c6711cfb4c84630c82da868785208e4c3b28ec9f19d8814e7599"
 dependencies = [
  "apollo-configuration",
  "apollo-errors",
@@ -442,7 +442,6 @@ dependencies = [
  "opentelemetry_sdk",
  "percent-encoding",
  "pin-project-lite",
- "quanta 0.13.0",
  "schemars",
  "serde",
  "tokio",
@@ -2772,13 +2771,10 @@ dependencies = [
  "futures-sink",
  "futures-timer",
  "futures-util",
- "getrandom 0.3.4",
  "hashbrown 0.16.1",
  "nonzero_ext",
  "parking_lot 0.12.5",
  "portable-atomic",
- "quanta 0.12.6",
- "rand 0.9.5",
  "smallvec",
  "spinning_top",
  "web-time",
@@ -4858,9 +4854,9 @@ dependencies = [
 
 [[package]]
 name = "opentelemetry-aws"
-version = "0.21.0"
+version = "0.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b209f400fc7add8c3990203990f401a9fb0d2388b3c905609e1fab1faf875e0"
+checksum = "042a8411adc876670fd2034e722d784ddd88b87b972e2e541867da00527a640f"
 dependencies = [
  "http",
  "opentelemetry",
@@ -5430,36 +5426,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "quanta"
-version = "0.12.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3ab5a9d756f0d97bdc89019bd2e4ea098cf9cde50ee7564dde6b81ccc8f06c7"
-dependencies = [
- "crossbeam-utils",
- "libc",
- "once_cell",
- "raw-cpuid",
- "wasi",
- "web-sys",
- "winapi",
-]
-
-[[package]]
-name = "quanta"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "73be39b77b45d82a4d1a5793fe9a89a5c143ceaa6ad0d8417982566bb0f34e11"
-dependencies = [
- "libc",
- "portable-atomic",
- "raw-cpuid",
- "wasip1",
- "wasip2",
- "web-sys",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "quick-error"
 version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5647,15 +5613,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "60aa6af80be32871323012e02e6e65f8a7cc7890931ae421d217ad8fe0df2ccf"
 dependencies = [
  "rand_core 0.10.1",
-]
-
-[[package]]
-name = "raw-cpuid"
-version = "11.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "498cd0dc59d73224351ee52a95fee0f1a617a2eae0e7d9d720cc622c73a54186"
-dependencies = [
- "bitflags 2.13.2",
 ]
 
 [[package]]
@@ -8351,12 +8308,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 
 [[package]]
-name = "wasip1"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5e26842486624357dbeb8f0381cf1fb42f022291fd787d4a816768fec8cc760"
-
-[[package]]
 name = "wasip2"
 version = "1.0.4+wasi-0.2.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8831,9 +8782,6 @@ name = "wit-bindgen"
 version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
-dependencies = [
- "bitflags 2.13.2",
-]
 
 [[package]]
 name = "writeable"
