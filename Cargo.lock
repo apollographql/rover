@@ -53,6 +53,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df3ca8d1551af9c10613a1d38022524dc2ea76206f87b36e9d273bbe8e3e8d05"
 dependencies = [
  "cfg-if 1.0.5",
+ "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -176,12 +177,12 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "apollo-compiler"
-version = "1.33.1"
+version = "1.34.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4f434213000d555645e09bb7c521283f6a0f324ac57497854345fda70a972ec9"
+checksum = "b66d4206f1b44dd1c6fe3613d3f8b3b5d97eb4c02aa6613b8c8b32378bc53f5a"
 dependencies = [
  "ahash 0.8.16",
- "apollo-parser 0.8.7",
+ "apollo-parser 0.8.8",
  "ariadne",
  "futures",
  "indexmap 2.14.2",
@@ -478,9 +479,9 @@ dependencies = [
 
 [[package]]
 name = "apollo-parser"
-version = "0.8.7"
+version = "0.8.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "61e7b65fce383a71e165834de0bc0fb44b84c840e174f0c5b3914ab76c88ff14"
+checksum = "31b1364e0df57e2e2f37f06d8207523bb3fc811cef1910c6b776c00f40bf5d8d"
 dependencies = [
  "memchr",
  "rowan",
@@ -1933,7 +1934,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "66af3a5d520f8f77b453012b90e634cceacdb12929341f6e9778778258ad1e10"
 dependencies = [
  "heck",
- "indexmap 2.14.2",
+ "indexmap 1.9.3",
  "itertools 0.15.0",
  "proc-macro-crate",
  "proc-macro2",
@@ -2293,7 +2294,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3564,7 +3565,7 @@ checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
 dependencies = [
  "hermit-abi",
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4459,7 +4460,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5519,7 +5520,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5907,10 +5908,10 @@ name = "rover"
 version = "1.1.0"
 dependencies = [
  "anyhow",
- "apollo-compiler 1.33.1",
+ "apollo-compiler 1.34.0",
  "apollo-federation-types",
  "apollo-language-server",
- "apollo-parser 0.8.7",
+ "apollo-parser 0.8.8",
  "assert-json-diff",
  "assert_cmd",
  "assert_fs",
@@ -6052,10 +6053,10 @@ name = "rover-client"
 version = "0.0.0"
 dependencies = [
  "anyhow",
- "apollo-compiler 1.33.1",
+ "apollo-compiler 1.34.0",
  "apollo-federation-types",
  "apollo-http-client",
- "apollo-parser 0.8.7",
+ "apollo-parser 0.8.8",
  "ariadne",
  "backon",
  "bon",
@@ -6184,7 +6185,7 @@ dependencies = [
 name = "rover-schema"
 version = "0.0.0"
 dependencies = [
- "apollo-compiler 1.33.1",
+ "apollo-compiler 1.34.0",
  "bon",
  "heck",
  "indoc",
@@ -6383,7 +6384,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6441,7 +6442,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7253,7 +7254,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3cf681d955b5748dcc7af5b9347959b947e2bf75b4e1432b2298624c74b8376b"
 dependencies = [
  "anyhow",
- "apollo-compiler 1.33.1",
+ "apollo-compiler 1.34.0",
  "cached",
  "clap",
  "http-body-util",
@@ -7422,10 +7423,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7470,7 +7471,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "230a1b821ccbd75b185820a1f1ff7b14d21da1e442e22c0863ea5f08771a8874"
 dependencies = [
  "rustix 1.1.6",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -8514,7 +8515,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -8823,7 +8824,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d6f32a0ff4a9f6f01231eb2059cc85479330739333e0e58cadf03b6af2cca10"
 dependencies = [
  "cfg-if 1.0.5",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
